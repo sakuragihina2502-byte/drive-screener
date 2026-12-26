@@ -722,8 +722,8 @@ def fetch_fundamentals_yfinance(ticker: str) -> StockFundamentals:
 
 def fetch_fundamentals_yahooquery(ticker: str) -> Optional[StockFundamentals]:
     """
-    Pull multi-quarter income statements & earnings history using `yahooquery`
-    (no API key required; often provides deeper quarterly history).
+    Pull sector, multi-quarter income statements & earnings history using `yahooquery`
+    (no API key required; serves as both deep quarterly source and sector/beats fallback).
     """
     try:
         from yahooquery import Ticker as YQTicker  # type: ignore
@@ -732,6 +732,31 @@ def fetch_fundamentals_yahooquery(ticker: str) -> Optional[StockFundamentals]:
 
     try:
         yq = YQTicker(ticker)
+        sector = "Unknown"
+        try:
+            prof = yq.asset_profile
+            if isinstance(prof, dict):
+                entry = prof.get(ticker) or prof.get(ticker.upper()) or {}
+                if isinstance(entry, dict) and entry.get("sector"):
+                    sector = str(entry["sector"])
+        except Exception:
+            pass
+
+        beats = 0
+        try:
+            eh = yq.earning_history
+            if isinstance(eh, pd.DataFrame) and not eh.empty:
+                if {"epsActual", "epsEstimate"}.issubset(eh.columns):
+                    recent_eh = eh.dropna(subset=["epsActual", "epsEstimate"]).tail(4)
+                    beats = int((recent_eh["epsActual"] > recent_eh["epsEstimate"]).sum())
+        except Exception:
+            pass
+
+        eps_yoy: List[float] = []
+        rev_yoy: List[float] = []
+        margins: List[float] = []
+        lbls: List[str] = []
+
         inc_df = yq.income_statement(frequency="q")
         if isinstance(inc_df, pd.DataFrame) and not inc_df.empty:
             inc_df = inc_df.reset_index()
@@ -741,7 +766,6 @@ def fetch_fundamentals_yahooquery(ticker: str) -> Optional[StockFundamentals]:
 
                 eps_series: List[Tuple[str, float]] = []
                 rev_series: List[Tuple[str, float]] = []
-                margins: List[float] = []
 
                 for _, row in inc_df.iterrows():
                     d = str(row.get("asOfDate", ""))[:10]
@@ -758,14 +782,17 @@ def fetch_fundamentals_yahooquery(ticker: str) -> Optional[StockFundamentals]:
                 _, eps_yoy = compute_yoy_growth_series(eps_series, max_quarters=4)
                 lbls, rev_yoy = compute_yoy_growth_series(rev_series, max_quarters=4)
 
-                return StockFundamentals(
-                    ticker=ticker,
-                    eps_yoy_quarters=eps_yoy,
-                    sales_yoy_quarters=rev_yoy,
-                    margin_quarters=margins[-4:],
-                    quarter_labels=lbls,
-                    provider_used="yahooquery",
-                )
+        if sector != "Unknown" or eps_yoy or rev_yoy or margins or beats > 0:
+            return StockFundamentals(
+                ticker=ticker,
+                sector=sector,
+                eps_yoy_quarters=eps_yoy,
+                sales_yoy_quarters=rev_yoy,
+                margin_quarters=margins[-4:],
+                quarter_labels=lbls,
+                recent_eps_beats=beats,
+                provider_used="yahooquery",
+            )
     except Exception as exc:
         print(f"[WARN] yahooquery lookup failed for {ticker}: {exc}", file=sys.stderr)
     return None
@@ -1395,7 +1422,7 @@ def _fetch_fundamentals_for_ticker(
         return merge_fundamentals(base_fund, fetch_fundamentals_finnhub(ticker, finnhub_api_key))
 
     chosen = base_fund
-    if len(chosen.eps_yoy_quarters) < 3:
+    if len(chosen.eps_yoy_quarters) < 3 or chosen.sector == "Unknown" or chosen.recent_eps_beats == 0:
         chosen = merge_fundamentals(chosen, fetch_fundamentals_yahooquery(ticker))
     if len(chosen.eps_yoy_quarters) < 3 and av_api_key:
         chosen = merge_fundamentals(chosen, fetch_fundamentals_alpha_vantage(ticker, av_api_key))
