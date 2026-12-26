@@ -11,7 +11,7 @@ on:
           - live
           - demo
       universe:
-        description: "Built-in stock universe (ignored if custom tickers are provided)"
+        description: "Built-in market universe (ignored if custom tickers are provided)"
         type: choice
         default: us_all
         options:
@@ -20,7 +20,7 @@ on:
           - nasdaq100
           - default10
       tickers:
-        description: "Optional comma-separated custom tickers (leave empty to use built-in Full US Market)"
+        description: "Optional comma-separated custom tickers (leave empty for built-in Full US Market)"
         type: string
         default: ""
       benchmark:
@@ -28,17 +28,21 @@ on:
         type: string
         default: "SPY"
       min_price:
-        description: "Minimum stock price for market scan (default: 5.0)"
+        description: "Minimum closing price for institutional & ETF pools (default: 5.0)"
         type: string
         default: "5.0"
-      min_avg_vol:
-        description: "Minimum 50-day avg volume for market scan (default: 100000)"
+      min_dollar_vol:
+        description: "Minimum 50-day avg dollar volume in USD (default: 5000000 = $5M/day)"
         type: string
-        default: "100000"
+        default: "5000000"
       max_fundamentals:
-        description: "Top technical finalists to enrich with multi-quarter fundamentals (default: 120)"
+        description: "Top institutional stock finalists to enrich with fundamentals (default: 120)"
         type: string
         default: "120"
+      rs_history_days:
+        description: "Trading days of rolling daily RS history to export (default: 60)"
+        type: string
+        default: "60"
       fundamentals_provider:
         description: "Fundamentals data provider"
         type: choice
@@ -56,7 +60,7 @@ permissions:
 
 jobs:
   screen:
-    name: Run DRIVE Screener v2 (Full US Market)
+    name: Run DRIVE Screener v2 (Rank-of-Ranks Full US Market)
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -75,6 +79,9 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Verify Rank-of-Ranks RS Algorithm Unit Tests
+        run: python -m unittest discover -s tests -v
+
       - name: Run DRIVE Screener
         env:
           RUN_MODE: ${{ inputs.mode || 'live' }}
@@ -82,8 +89,9 @@ jobs:
           TICKERS: ${{ inputs.tickers || '' }}
           BENCHMARK: ${{ inputs.benchmark || 'SPY' }}
           MIN_PRICE: ${{ inputs.min_price || '5.0' }}
-          MIN_AVG_VOL: ${{ inputs.min_avg_vol || '100000' }}
+          MIN_DOLLAR_VOL: ${{ inputs.min_dollar_vol || '5000000' }}
           MAX_FUNDAMENTALS: ${{ inputs.max_fundamentals || '120' }}
+          RS_HISTORY_DAYS: ${{ inputs.rs_history_days || '60' }}
           PROVIDER: ${{ inputs.fundamentals_provider || 'auto' }}
         run: |
           set -o pipefail
@@ -100,6 +108,8 @@ jobs:
               --fundamentals-provider "$PROVIDER" \
               --output drive_screening_results.csv \
               --all-technicals-output drive_all_us_technicals.csv \
+              --rs-history-output drive_rs_history.csv \
+              --rs-history-days "$RS_HISTORY_DAYS" \
               --markdown-summary summary.md | tee report.txt
           else
             python drive_screener-v2.py \
@@ -107,12 +117,15 @@ jobs:
               --universe "$UNIVERSE" \
               --benchmark "$BENCHMARK" \
               --min-price "$MIN_PRICE" \
-              --min-avg-vol "$MIN_AVG_VOL" \
+              --min-dollar-vol "$MIN_DOLLAR_VOL" \
               --max-fundamentals "$MAX_FUNDAMENTALS" \
               --fundamentals-provider "$PROVIDER" \
               --top 50 \
               --output drive_screening_results.csv \
               --all-technicals-output drive_all_us_technicals.csv \
+              --etf-output drive_etf_rs_rankings.csv \
+              --rs-history-output drive_rs_history.csv \
+              --rs-history-days "$RS_HISTORY_DAYS" \
               --markdown-summary summary.md | tee report.txt
           fi
 
@@ -139,6 +152,8 @@ jobs:
           path: |
             drive_screening_results.csv
             drive_all_us_technicals.csv
+            drive_etf_rs_rankings.csv
+            drive_rs_history.csv
             report.txt
             summary.md
           retention-days: 30
