@@ -1,48 +1,55 @@
 #!/usr/bin/env python3
 """
-DRIVE Momentum Stock Screening Framework (v2 - Multi-Quarter Fundamentals)
-==========================================================================
+DRIVE Momentum Stock Screening Framework (v2 - Full US Market + Multi-Quarter Fundamentals)
+===========================================================================================
 Automated stock screener implementing the 5-pillar DRIVE methodology:
   D - Direction (Market Timing Gatekeeper + Stock Uptrend Template)
-  R - Relative Strength (RS Rating >= 80, RS Line New Highs)
+  R - Relative Strength (Full-Market RS Rating >= 80, RS Line New Highs)
   I - Industry Group (Sector Strength & True Leader Ranking)
   V - Volume (Institutional Accumulation & MVP / Ants Indicator)
   E - Earnings (Multi-Quarter EPS/Sales Growth, Code 33, Earnings Surprises)
 
-Free Financial Data Providers Supported (for --live mode):
-  - auto (default): Uses Yahoo Finance (`yfinance`) for price history, sector,
-    quarterly income statements (EPS, Revenue, Net Margins), and earnings
-    surprises, and automatically supplements with `yahooquery` (no API key
-    needed) or `alpha_vantage` / `finnhub` if installed and configured.
-  - yfinance:       Yahoo Finance via `yfinance` (no API key required)
-  - yahooquery:     Yahoo Finance via `yahooquery` (no API key required,
-                    often returns deeper quarterly history & earnings trends)
-  - alpha_vantage:  Alpha Vantage free tier via `alpha_vantage` package
-  - finnhub:        Finnhub free tier via `finnhub-python` package
+Built-in Default Stock Universe (`--universe us_all`):
+  Automatically fetches the entire US stock market (NASDAQ + NYSE + NYSE American/AMEX
+  common stocks & ADRs via the official NASDAQ Trader Symbol Directory, with SEC EDGAR
+  fallback), runs a fast 2-stage screening funnel:
+    Stage 1: Batch OHLCV download & full-market D/R/V technical + true market-wide RS Rating.
+    Stage 2: Concurrent multi-quarter fundamental & sector enrichment (I & E) on top
+             D + R finalists.
 
 Usage:
-  1. Demo mode (offline test with realistic sample data):
+  1. Full US Market Live Mode (default built-in universe, no API key required):
+       python drive_screener-v2.py --live
+
+  2. Demo mode (offline test with realistic sample data):
        python drive_screener-v2.py --demo
 
-  2. Live mode (auto-selects free providers, no API key required):
+  3. Custom tickers override:
        python drive_screener-v2.py --live --tickers NVDA,AVGO,TSLA,HIMS,AMR
 
-  3. Live mode with yahooquery for deeper multi-quarter history:
-       python drive_screener-v2.py --live --fundamentals-provider yahooquery --tickers NVDA,AVGO,TSLA
+  4. Alternative built-in universes (us_all, sp500, nasdaq100, default10):
+       python drive_screener-v2.py --live --universe sp500
 """
 
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import io
+import logging
 import os
+import re
 import sys
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
+import requests
+
 
 
 # ---------------------------------------------------------------------------
@@ -262,13 +269,17 @@ def analyze_stock_technicals(
     benchmark_df: pd.DataFrame,
 ) -> Dict:
     """Compute D (Uptrend Template), R (RS Line, 12m return), and V (Volume/MVP)."""
-    df = stock_df.copy().sort_index()
-    if len(df) < 220:
-        raise ValueError(f"{ticker}: need at least 220 trading days, got {len(df)}")
+    required_cols = {"Close", "High", "Volume"}
+    if not required_cols.issubset(stock_df.columns):
+        raise ValueError(f"{ticker}: missing required OHLCV columns")
 
-    close = df["Close"]
-    high = df["High"]
-    vol = df["Volume"]
+    df = stock_df[["Close", "High", "Volume"]].dropna().sort_index()
+    if len(df) < 221:
+        raise ValueError(f"{ticker}: need at least 221 trading days, got {len(df)}")
+
+    close = df["Close"].astype(float)
+    high = df["High"].astype(float)
+    vol = df["Volume"].astype(float)
 
     sma_50 = close.rolling(50).mean()
     sma_200 = close.rolling(200).mean()
@@ -277,17 +288,27 @@ def analyze_stock_technicals(
     latest_close = float(close.iloc[-1])
     latest_sma50 = float(sma_50.iloc[-1])
     latest_sma200 = float(sma_200.iloc[-1])
+    prev_sma50 = float(sma_50.iloc[-21])
+    prev_sma200 = float(sma_200.iloc[-21])
+
+    if (
+        latest_close <= 0
+        or pd.isna(latest_sma50)
+        or pd.isna(latest_sma200)
+        or pd.isna(prev_sma50)
+        or pd.isna(prev_sma200)
+    ):
+        raise ValueError(f"{ticker}: invalid price or moving average values")
 
     window_52w = min(252, len(df))
     high_52w = float(high.tail(window_52w).max())
+    if high_52w <= 0 or pd.isna(high_52w):
+        raise ValueError(f"{ticker}: invalid 52-week high")
     dist_52w_pct = ((high_52w - latest_close) / high_52w) * 100.0
 
     c1_above_50 = latest_close > latest_sma50
     c2_50_above_200 = latest_sma50 > latest_sma200
-    c3_mas_rising = (
-        latest_sma50 > float(sma_50.iloc[-21])
-        and latest_sma200 > float(sma_200.iloc[-21])
-    )
+    c3_mas_rising = (latest_sma50 > prev_sma50) and (latest_sma200 > prev_sma200)
 
     last_50 = df.tail(50).copy()
     last_50["ret"] = last_50["Close"].pct_change()
@@ -308,10 +329,10 @@ def analyze_stock_technicals(
     uptrend_pass = all(uptrend_checks.values())
 
     lookback_12m = min(252, len(df) - 1)
-    ret_12m_pct = (
-        (latest_close - float(close.iloc[-lookback_12m - 1]))
-        / float(close.iloc[-lookback_12m - 1])
-    ) * 100.0
+    base_12m_price = float(close.iloc[-lookback_12m - 1])
+    if base_12m_price <= 0 or pd.isna(base_12m_price):
+        raise ValueError(f"{ticker}: invalid 12M base price")
+    ret_12m_pct = ((latest_close - base_12m_price) / base_12m_price) * 100.0
 
     if len(df) >= 120:
         pre_consol_low = float(close.iloc[-120:-30].min())
@@ -325,15 +346,19 @@ def analyze_stock_technicals(
         prior_gain_pct = ret_12m_pct
 
     aligned = pd.concat(
-        [close.rename("stock"), benchmark_df["Close"].rename("bench")],
+        [close.rename("stock"), benchmark_df["Close"].astype(float).rename("bench")],
         axis=1,
         join="inner",
     ).dropna()
-    rs_line = aligned["stock"] / aligned["bench"]
-    rs_window = min(252, len(rs_line))
-    rs_line_new_high = bool(
-        rs_line.iloc[-1] >= rs_line.tail(rs_window).max() * 0.995
-    )
+    aligned = aligned[aligned["bench"] > 0]
+    if not aligned.empty:
+        rs_line = aligned["stock"] / aligned["bench"]
+        rs_window = min(252, len(rs_line))
+        rs_line_new_high = bool(
+            rs_line.iloc[-1] >= rs_line.tail(rs_window).max() * 0.995
+        )
+    else:
+        rs_line_new_high = False
 
     mvp_status, mvp_details = compute_mvp_indicator(df)
 
@@ -345,14 +370,17 @@ def analyze_stock_technicals(
 
     prior_20_high = float(high.iloc[-21:-1].max())
     latest_vol = float(vol.iloc[-1])
-    latest_vol50 = float(vol_50.iloc[-1])
+    latest_vol50 = float(vol_50.iloc[-1]) if pd.notna(vol_50.iloc[-1]) else 0.0
     breakout_vol_surge = bool(
-        latest_close > prior_20_high and latest_vol >= 1.5 * latest_vol50
+        latest_vol50 > 0
+        and latest_close > prior_20_high
+        and latest_vol >= 1.5 * latest_vol50
     )
 
     return {
         "ticker": ticker,
         "close": round(latest_close, 2),
+        "avg_vol_50": round(latest_vol50, 0),
         "high_52w": round(high_52w, 2),
         "dist_from_52w_high_pct": round(dist_52w_pct, 2),
         "sma_50": round(latest_sma50, 2),
@@ -443,14 +471,21 @@ def fetch_fundamentals_yfinance(ticker: str) -> StockFundamentals:
     import yfinance as yf  # type: ignore
 
     tk = yf.Ticker(ticker)
-    info = tk.info or {}
-    sector = info.get("sector", "Unknown")
+    try:
+        info = tk.info or {}
+    except Exception:
+        info = {}
+    sector = info.get("sector") or "Unknown"
 
     fund = StockFundamentals(ticker=ticker, sector=sector, provider_used="yfinance")
 
-    q_inc = getattr(tk, "quarterly_income_stmt", None)
-    if q_inc is None or q_inc.empty:
-        q_inc = getattr(tk, "quarterly_financials", None)
+    q_inc = None
+    try:
+        q_inc = getattr(tk, "quarterly_income_stmt", None)
+        if q_inc is None or q_inc.empty:
+            q_inc = getattr(tk, "quarterly_financials", None)
+    except Exception:
+        q_inc = None
 
     if q_inc is not None and not q_inc.empty:
         rev_series = _extract_row_series(q_inc, ["Total Revenue", "Operating Revenue", "Revenue"])
@@ -474,11 +509,17 @@ def fetch_fundamentals_yfinance(ticker: str) -> StockFundamentals:
     if not fund.eps_yoy_quarters:
         eps_g = info.get("earningsQuarterlyGrowth")
         if eps_g is not None:
-            fund.eps_yoy_quarters = [round(float(eps_g) * 100.0, 1)]
+            try:
+                fund.eps_yoy_quarters = [round(float(eps_g) * 100.0, 1)]
+            except (ValueError, TypeError):
+                pass
     if not fund.sales_yoy_quarters:
         rev_g = info.get("revenueGrowth")
         if rev_g is not None:
-            fund.sales_yoy_quarters = [round(float(rev_g) * 100.0, 1)]
+            try:
+                fund.sales_yoy_quarters = [round(float(rev_g) * 100.0, 1)]
+            except (ValueError, TypeError):
+                pass
 
     try:
         eh = getattr(tk, "earnings_history", None)
@@ -798,69 +839,539 @@ def run_drive_screener(
 
 
 # ---------------------------------------------------------------------------
-# Data Loaders: Live (Multi-Provider) & Offline Demo Mode
+# Built-in Stock Universes (Default: Full US Stock Market)
 # ---------------------------------------------------------------------------
 
-def load_live_data(
+DEFAULT_10_TICKERS: List[str] = [
+    "NVDA", "AVGO", "TSM", "TSLA", "MSTR", "AMR", "HCC", "HIMS", "PLTR", "SMCI",
+]
+
+_NON_COMMON_NAME_RE = re.compile(
+    r"\b("
+    r"warrants?|rights?|units?|preferred|pfd|depositary|debentures?|"
+    r"notes|etf|etn|nextshares|contingent\s+value|when\s+issued|subordinated"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_HTTP_HEADERS = {
+    "User-Agent": "DRIVE-Momentum-Screener/2.0 (https://github.com/sakuragihina2502-byte/drive-screener)",
+}
+
+
+def _normalize_us_symbol(raw_symbol: str, security_name: str = "", is_nasdaq: bool = False) -> Optional[str]:
+    """Normalize a US exchange ticker to Yahoo Finance format and filter non-common issues."""
+    sym = raw_symbol.strip().upper()
+    if not sym:
+        return None
+
+    # Exclude symbols with preferred/special delimiters
+    if any(ch in sym for ch in ("$", "^", "/", "+", "~", " ")):
+        return None
+
+    # Exclude obvious warrants, rights, units, preferreds, notes, ETFs/ETNs by name
+    if security_name:
+        if "%" in security_name or _NON_COMMON_NAME_RE.search(security_name):
+            return None
+
+    # Convert valid share classes (e.g. BRK.B -> BRK-B) and drop .W/.U/.R/.WS etc.
+    if "." in sym:
+        parts = sym.split(".")
+        if len(parts) == 2 and parts[0].isalpha() and parts[1] in {"A", "B", "C"}:
+            sym = f"{parts[0]}-{parts[1]}"
+        else:
+            return None
+
+    if "-" in sym:
+        parts = sym.split("-")
+        if not (len(parts) == 2 and parts[0].isalpha() and parts[1] in {"A", "B", "C"}):
+            return None
+
+    # NASDAQ 5-letter 5th-letter special issue codes: Warrant, Right, Unit, Preferred, Bankrupt, When-Issued, Misc
+    if is_nasdaq and len(sym) == 5 and sym.isalpha() and sym[-1] in {"W", "R", "U", "P", "Q", "V", "Z"}:
+        return None
+
+    if not re.match(r"^[A-Z]{1,5}(-[A-C])?$", sym):
+        return None
+
+    return sym
+
+
+def fetch_us_market_tickers(timeout: int = 30) -> Tuple[List[str], str]:
+    """
+    Fetch the full US stock market universe (NASDAQ + NYSE + NYSE American/AMEX + Arca/BATS/IEX
+    common stocks & ADRs, excluding ETFs, warrants, rights, units, preferreds, and test issues).
+
+    Primary source: Official NASDAQ Trader Symbol Directory (updated daily, free, no API key).
+    Fallback source: Official SEC EDGAR company_tickers.json.
+    """
+    tickers: set[str] = set()
+    sources_used: List[str] = []
+
+    nasdaq_url = "https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt"
+    other_url = "https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt"
+
+    try:
+        resp = requests.get(nasdaq_url, headers=_HTTP_HEADERS, timeout=timeout)
+        resp.raise_for_status()
+        lines = resp.text.splitlines()
+        for line in lines[1:]:
+            if not line or line.startswith("File Creation Time"):
+                continue
+            parts = line.split("|")
+            if len(parts) < 8:
+                continue
+            raw_sym, sec_name, _cat, test_issue, _fin, _lot, etf, nextshares = parts[:8]
+            if test_issue.strip().upper() == "Y" or etf.strip().upper() == "Y" or nextshares.strip().upper() == "Y":
+                continue
+            norm = _normalize_us_symbol(raw_sym, sec_name, is_nasdaq=True)
+            if norm:
+                tickers.add(norm)
+        sources_used.append("NASDAQ Trader (nasdaqlisted)")
+    except Exception as exc:
+        print(f"[WARN] Failed fetching nasdaqlisted.txt: {exc}", file=sys.stderr)
+
+    try:
+        resp = requests.get(other_url, headers=_HTTP_HEADERS, timeout=timeout)
+        resp.raise_for_status()
+        lines = resp.text.splitlines()
+        for line in lines[1:]:
+            if not line or line.startswith("File Creation Time"):
+                continue
+            parts = line.split("|")
+            if len(parts) < 8:
+                continue
+            act_sym, sec_name, _exch, _cqs, etf, _lot, test_issue, _nasdaq_sym = parts[:8]
+            if test_issue.strip().upper() == "Y" or etf.strip().upper() == "Y":
+                continue
+            norm = _normalize_us_symbol(act_sym, sec_name, is_nasdaq=False)
+            if norm:
+                tickers.add(norm)
+        sources_used.append("NASDAQ Trader (otherlisted: NYSE/AMEX/Arca/BATS/IEX)")
+    except Exception as exc:
+        print(f"[WARN] Failed fetching otherlisted.txt: {exc}", file=sys.stderr)
+
+    if len(tickers) >= 500:
+        return sorted(tickers), " + ".join(sources_used)
+
+    # Fallback: SEC EDGAR company_tickers.json
+    try:
+        sec_url = "https://www.sec.gov/files/company_tickers.json"
+        resp = requests.get(sec_url, headers=_HTTP_HEADERS, timeout=timeout)
+        resp.raise_for_status()
+        payload = resp.json()
+        for item in payload.values():
+            raw_sym = str(item.get("ticker", ""))
+            title = str(item.get("title", ""))
+            norm = _normalize_us_symbol(raw_sym, title, is_nasdaq=False)
+            if norm:
+                tickers.add(norm)
+        if tickers:
+            return sorted(tickers), "SEC EDGAR (company_tickers.json)"
+    except Exception as exc:
+        print(f"[WARN] Failed fetching SEC EDGAR fallback: {exc}", file=sys.stderr)
+
+    raise RuntimeError(
+        "Unable to fetch US stock market ticker directory from NASDAQ Trader or SEC EDGAR."
+    )
+
+
+def fetch_wikipedia_index_tickers(index_name: str, timeout: int = 20) -> Tuple[List[str], str]:
+    """Fetch S&P 500 or Nasdaq-100 constituent tickers from Wikipedia."""
+    if index_name == "sp500":
+        url = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
+        resp = requests.get(url, headers=_HTTP_HEADERS, timeout=timeout)
+        resp.raise_for_status()
+        tables = pd.read_html(io.StringIO(resp.text))
+        syms = [str(s).strip().upper().replace(".", "-") for s in tables[0]["Symbol"].dropna()]
+        return sorted(set(syms)), "Wikipedia S&P 500"
+    if index_name == "nasdaq100":
+        url = "https://en.wikipedia.org/wiki/Nasdaq-100"
+        resp = requests.get(url, headers=_HTTP_HEADERS, timeout=timeout)
+        resp.raise_for_status()
+        tables = pd.read_html(io.StringIO(resp.text))
+        for tbl in tables:
+            for col in ("Ticker", "Symbol"):
+                if col in tbl.columns and len(tbl) >= 90:
+                    syms = [str(s).strip().upper().replace(".", "-") for s in tbl[col].dropna()]
+                    return sorted(set(syms)), "Wikipedia Nasdaq-100"
+    raise RuntimeError(f"Could not parse constituent list for universe '{index_name}'.")
+
+
+def resolve_universe(
+    universe: str,
+    tickers_arg: Optional[str] = None,
+    tickers_file: Optional[Path] = None,
+) -> Tuple[List[str], str, bool]:
+    """
+    Resolve the ticker universe.
+    Returns (tickers, description, is_custom_list).
+    """
+    if tickers_file and tickers_file.exists():
+        tickers = [
+            line.strip().upper()
+            for line in tickers_file.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        return list(dict.fromkeys(tickers)), f"Custom file ({tickers_file.name})", True
+
+    if tickers_arg and tickers_arg.strip():
+        tickers = [t.strip().upper() for t in tickers_arg.split(",") if t.strip()]
+        return list(dict.fromkeys(tickers)), "Custom --tickers list", True
+
+    if universe == "us_all":
+        tickers, src = fetch_us_market_tickers()
+        return tickers, f"Full US Stock Market [{src}]", False
+    if universe in ("sp500", "nasdaq100"):
+        tickers, src = fetch_wikipedia_index_tickers(universe)
+        return tickers, f"{universe.upper()} [{src}]", False
+    if universe == "default10":
+        return list(DEFAULT_10_TICKERS), "Default 10 Momentum Stocks", True
+
+    raise ValueError(f"Unsupported universe: {universe}")
+
+
+# ---------------------------------------------------------------------------
+# Data Loaders: Fast Batch OHLCV + Two-Stage Live Pipeline & Demo Mode
+# ---------------------------------------------------------------------------
+
+def _extract_ticker_df(batch_df: pd.DataFrame, ticker: str, batch_size: int) -> Optional[pd.DataFrame]:
+    """Safely extract a single ticker's OHLCV DataFrame from a yf.download batch result."""
+    if batch_df is None or batch_df.empty:
+        return None
+
+    if isinstance(batch_df.columns, pd.MultiIndex):
+        lvl0 = set(batch_df.columns.get_level_values(0))
+        lvl1 = set(batch_df.columns.get_level_values(1))
+        if ticker in lvl0:
+            sub = batch_df[ticker].copy()
+        elif ticker in lvl1:
+            sub = batch_df.xs(ticker, axis=1, level=1).copy()
+        else:
+            return None
+    else:
+        if batch_size != 1:
+            return None
+        sub = batch_df.copy()
+
+    if sub.empty or not {"Close", "High", "Volume"}.issubset(sub.columns):
+        return None
+    sub = sub.dropna(subset=["Close", "High", "Volume"])
+    return sub if not sub.empty else None
+
+
+def download_price_history_batch(
     tickers: List[str],
     benchmark: str = "SPY",
-    provider: str = "auto",
-    av_api_key: Optional[str] = None,
-    finnhub_api_key: Optional[str] = None,
-) -> Tuple[pd.DataFrame, Dict[str, pd.DataFrame], Dict[str, StockFundamentals]]:
-    """Fetch 15 months of daily OHLCV and multi-quarter fundamentals from free providers."""
+    batch_size: int = 150,
+    pause_seconds: float = 0.5,
+) -> Tuple[pd.DataFrame, Dict[str, pd.DataFrame]]:
+    """Batch-download 15 months of daily OHLCV for benchmark and all candidate tickers."""
     try:
         import yfinance as yf  # type: ignore
     except ImportError as exc:
         raise RuntimeError(
             "Live mode requires `yfinance`. Install it locally with:\n"
-            "  pip install yfinance pandas numpy\n"
+            "  pip install -r requirements.txt\n"
             "Or run `python drive_screener-v2.py --demo` to test offline."
         ) from exc
 
+    # Suppress noisy per-ticker yfinance error spam during full-market batch scans
+    logging.getLogger("yfinance").setLevel(logging.CRITICAL)
+
     bench_df = yf.download(benchmark, period="15mo", progress=False, auto_adjust=True)
-    if bench_df.empty:
+    if bench_df is None or bench_df.empty:
         raise RuntimeError(f"Failed to download benchmark {benchmark}.")
     if isinstance(bench_df.columns, pd.MultiIndex):
         bench_df.columns = bench_df.columns.get_level_values(0)
+    bench_df = bench_df.dropna(subset=["Close", "Volume"])
 
     stock_data: Dict[str, pd.DataFrame] = {}
-    fundamentals: Dict[str, StockFundamentals] = {}
+    total = len(tickers)
+    total_batches = (total + batch_size - 1) // batch_size
 
-    for t in tickers:
-        df = yf.download(t, period="15mo", progress=False, auto_adjust=True)
-        if df.empty:
-            print(f"[WARN] No price data for {t}", file=sys.stderr)
+    for b_idx in range(total_batches):
+        start = b_idx * batch_size
+        batch = tickers[start : start + batch_size]
+        if b_idx == 0 or (b_idx + 1) % 5 == 0 or (b_idx + 1) == total_batches:
+            print(
+                f"[Stage 1/2] Downloading OHLCV batch {b_idx + 1}/{total_batches} "
+                f"({min(start + len(batch), total)}/{total} tickers, valid so far: {len(stock_data)})...",
+                file=sys.stderr,
+                flush=True,
+            )
+        try:
+            raw = yf.download(
+                batch if len(batch) > 1 else batch[0],
+                period="15mo",
+                group_by="ticker",
+                threads=True,
+                progress=False,
+                auto_adjust=True,
+            )
+        except Exception as exc:
+            print(f"[WARN] Batch {b_idx + 1} download error: {exc}", file=sys.stderr)
             continue
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
-        stock_data[t] = df
 
-        base_fund = fetch_fundamentals_yfinance(t)
+        for t in batch:
+            sub = _extract_ticker_df(raw, t, len(batch))
+            if sub is not None and len(sub) >= 221:
+                stock_data[t] = sub
 
-        if provider == "yfinance":
-            fundamentals[t] = base_fund
-        elif provider == "yahooquery":
-            fundamentals[t] = merge_fundamentals(base_fund, fetch_fundamentals_yahooquery(t))
-        elif provider == "alpha_vantage":
-            if not av_api_key:
-                raise RuntimeError("--fundamentals-provider alpha_vantage requires --av-key or ALPHAVANTAGE_API_KEY.")
-            fundamentals[t] = merge_fundamentals(base_fund, fetch_fundamentals_alpha_vantage(t, av_api_key))
-        elif provider == "finnhub":
-            if not finnhub_api_key:
-                raise RuntimeError("--fundamentals-provider finnhub requires --finnhub-key or FINNHUB_API_KEY.")
-            fundamentals[t] = merge_fundamentals(base_fund, fetch_fundamentals_finnhub(t, finnhub_api_key))
-        else:  # "auto": cascade through installed free providers until >= 3 quarters of YoY data
-            chosen = base_fund
-            if len(chosen.eps_yoy_quarters) < 3:
-                chosen = merge_fundamentals(chosen, fetch_fundamentals_yahooquery(t))
-            if len(chosen.eps_yoy_quarters) < 3 and av_api_key:
-                chosen = merge_fundamentals(chosen, fetch_fundamentals_alpha_vantage(t, av_api_key))
-            if len(chosen.eps_yoy_quarters) < 3 and finnhub_api_key:
-                chosen = merge_fundamentals(chosen, fetch_fundamentals_finnhub(t, finnhub_api_key))
-            fundamentals[t] = chosen
+        if b_idx + 1 < total_batches and pause_seconds > 0:
+            time.sleep(pause_seconds)
 
-    return bench_df, stock_data, fundamentals
+    return bench_df, stock_data
+
+
+def _fetch_fundamentals_for_ticker(
+    ticker: str,
+    provider: str = "auto",
+    av_api_key: Optional[str] = None,
+    finnhub_api_key: Optional[str] = None,
+) -> StockFundamentals:
+    """Fetch and merge fundamentals for a single ticker using the selected provider strategy."""
+    base_fund = fetch_fundamentals_yfinance(ticker)
+
+    if provider == "yfinance":
+        return base_fund
+    if provider == "yahooquery":
+        return merge_fundamentals(base_fund, fetch_fundamentals_yahooquery(ticker))
+    if provider == "alpha_vantage":
+        if not av_api_key:
+            raise RuntimeError("--fundamentals-provider alpha_vantage requires --av-key or ALPHAVANTAGE_API_KEY.")
+        return merge_fundamentals(base_fund, fetch_fundamentals_alpha_vantage(ticker, av_api_key))
+    if provider == "finnhub":
+        if not finnhub_api_key:
+            raise RuntimeError("--fundamentals-provider finnhub requires --finnhub-key or FINNHUB_API_KEY.")
+        return merge_fundamentals(base_fund, fetch_fundamentals_finnhub(ticker, finnhub_api_key))
+
+    # "auto": cascade through free providers until >= 3 quarters of YoY data
+    chosen = base_fund
+    if len(chosen.eps_yoy_quarters) < 3:
+        chosen = merge_fundamentals(chosen, fetch_fundamentals_yahooquery(ticker))
+    if len(chosen.eps_yoy_quarters) < 3 and av_api_key:
+        chosen = merge_fundamentals(chosen, fetch_fundamentals_alpha_vantage(ticker, av_api_key))
+    if len(chosen.eps_yoy_quarters) < 3 and finnhub_api_key:
+        chosen = merge_fundamentals(chosen, fetch_fundamentals_finnhub(ticker, finnhub_api_key))
+    return chosen
+
+
+def _compute_preliminary_tech_score(tech_row: Dict, rs_rating: int) -> float:
+    """Compute the 80-point technical subtotal (D + R + Dist52wH + MVP + RS New High)."""
+    score = 0.0
+    score += 25.0 if tech_row["uptrend_template_pass"] else sum(tech_row["uptrend_checks"].values()) * 4.0
+    score += (rs_rating / 99.0) * 25.0
+    score += max(0.0, 15.0 - tech_row["dist_from_52w_high_pct"])
+    score += 10.0 if tech_row["mvp_status"].startswith("Green") else (
+        6.0 if tech_row["mvp_status"].startswith(("Yellow", "Blue")) else 0.0
+    )
+    score += 5.0 if tech_row["rs_line_new_high"] else 0.0
+    return round(score, 2)
+
+
+def run_two_stage_live_screener(
+    tickers: List[str],
+    universe_label: str,
+    benchmark: str = "SPY",
+    provider: str = "auto",
+    av_api_key: Optional[str] = None,
+    finnhub_api_key: Optional[str] = None,
+    batch_size: int = 150,
+    min_price: float = 5.0,
+    min_avg_vol: float = 100_000.0,
+    max_fundamentals: int = 120,
+    workers: int = 5,
+) -> Tuple[MarketTimingResult, List[StockScreenResult], List[Dict[str, Any]], Dict[str, Any]]:
+    """
+    Two-stage full-market DRIVE screening pipeline:
+      Stage 1: Batch-download OHLCV and compute D/R/V technicals & true full-market RS Rating
+               across the entire universe.
+      Stage 2: Concurrently fetch multi-quarter fundamentals & sector data (I & E) for the top
+               D + R finalists, then compute final DRIVE scores and sector leaders.
+    """
+    t0 = time.time()
+    bench_df, stock_data = download_price_history_batch(
+        tickers=tickers,
+        benchmark=benchmark,
+        batch_size=batch_size,
+    )
+    market = evaluate_market_timing(bench_df, benchmark=benchmark)
+
+    tech_rows: List[Dict[str, Any]] = []
+    for ticker, df in stock_data.items():
+        try:
+            row = analyze_stock_technicals(ticker, df, bench_df)
+        except ValueError:
+            continue
+        if min_price > 0 and row["close"] < min_price:
+            continue
+        if min_avg_vol > 0 and row["avg_vol_50"] < min_avg_vol:
+            continue
+        tech_rows.append(row)
+
+    stats: Dict[str, Any] = {
+        "universe_label": universe_label,
+        "universe_total": len(tickers),
+        "downloaded_count": len(stock_data),
+        "eligible_count": len(tech_rows),
+        "min_price": min_price,
+        "min_avg_vol": min_avg_vol,
+        "uptrend_pass_count": 0,
+        "uptrend_and_rs80_count": 0,
+        "fundamentals_count": 0,
+        "elapsed_seconds": 0.0,
+    }
+
+    if not tech_rows:
+        stats["elapsed_seconds"] = round(time.time() - t0, 1)
+        return market, [], [], stats
+
+    # Compute TRUE market-wide RS Rating (1–99) across ALL eligible US stocks
+    returns = pd.Series({r["ticker"]: r["return_12m_pct"] for r in tech_rows})
+    rs_ranks = returns.rank(pct=True) * 98.0 + 1.0
+
+    for r in tech_rows:
+        rs_val = int(round(float(rs_ranks[r["ticker"]])))
+        r["rs_rating"] = rs_val
+        r["rs_pass"] = rs_val >= 80
+        r["tech_score"] = _compute_preliminary_tech_score(r, rs_val)
+
+    # Sort full-market technical table: Uptrend + RS>=80 first, then tech_score desc
+    tech_rows.sort(
+        key=lambda r: (
+            1 if (r["uptrend_template_pass"] and r["rs_pass"]) else 0,
+            1 if r["uptrend_template_pass"] else 0,
+            r["tech_score"],
+            r["rs_rating"],
+        ),
+        reverse=True,
+    )
+
+    uptrend_pass_count = sum(1 for r in tech_rows if r["uptrend_template_pass"])
+    uptrend_rs80_count = sum(1 for r in tech_rows if r["uptrend_template_pass"] and r["rs_pass"])
+    stats["uptrend_pass_count"] = uptrend_pass_count
+    stats["uptrend_and_rs80_count"] = uptrend_rs80_count
+
+    # Stage 2 finalist selection
+    if max_fundamentals <= 0 or len(tech_rows) <= max_fundamentals:
+        finalists = tech_rows
+    else:
+        finalists = tech_rows[:max_fundamentals]
+
+    stats["fundamentals_count"] = len(finalists)
+    print(
+        f"[Stage 2/2] Full-market technical scan complete ({len(tech_rows)} eligible stocks; "
+        f"{uptrend_pass_count} Uptrend PASS, {uptrend_rs80_count} Uptrend+RS>=80). "
+        f"Fetching fundamentals for top {len(finalists)} finalists...",
+        file=sys.stderr,
+        flush=True,
+    )
+
+    fundamentals: Dict[str, StockFundamentals] = {}
+    finalist_tickers = [r["ticker"] for r in finalists]
+    max_w = max(1, min(workers, len(finalist_tickers)))
+
+    with ThreadPoolExecutor(max_workers=max_w) as pool:
+        future_map = {
+            pool.submit(
+                _fetch_fundamentals_for_ticker,
+                t,
+                provider,
+                av_api_key,
+                finnhub_api_key,
+            ): t
+            for t in finalist_tickers
+        }
+        done_count = 0
+        for fut in as_completed(future_map):
+            t = future_map[fut]
+            try:
+                fundamentals[t] = fut.result()
+            except Exception as exc:
+                print(f"[WARN] Fundamentals failed for {t}: {exc}", file=sys.stderr)
+                fundamentals[t] = StockFundamentals(ticker=t, provider_used="error")
+            done_count += 1
+            if done_count % 25 == 0 or done_count == len(finalist_tickers):
+                print(
+                    f"[Stage 2/2] Fundamentals fetched: {done_count}/{len(finalist_tickers)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+    results: List[StockScreenResult] = []
+    for r in finalists:
+        t = r["ticker"]
+        rs_rating = r["rs_rating"]
+        rs_pass = r["rs_pass"]
+        fund = fundamentals.get(t, StockFundamentals(ticker=t))
+
+        latest_eps = fund.eps_yoy_quarters[-1] if fund.eps_yoy_quarters else None
+        latest_sales = fund.sales_yoy_quarters[-1] if fund.sales_yoy_quarters else None
+        eps_50_plus = latest_eps is not None and latest_eps >= 50.0
+        code_33 = check_code_33(fund)
+
+        score = r["tech_score"]
+        score += 10.0 if eps_50_plus else 0.0
+        score += 10.0 if code_33 else 0.0
+
+        results.append(
+            StockScreenResult(
+                ticker=t,
+                sector=fund.sector,
+                close=r["close"],
+                high_52w=r["high_52w"],
+                dist_from_52w_high_pct=r["dist_from_52w_high_pct"],
+                sma_50=r["sma_50"],
+                sma_200=r["sma_200"],
+                uptrend_template_pass=r["uptrend_template_pass"],
+                uptrend_checks=r["uptrend_checks"],
+                return_12m_pct=r["return_12m_pct"],
+                rs_rating=rs_rating,
+                rs_pass=rs_pass,
+                rs_line_new_high=r["rs_line_new_high"],
+                prior_gain_pct=r["prior_gain_pct"],
+                mvp_status=r["mvp_status"],
+                mvp_details=r["mvp_details"],
+                up_vol_gt_down_vol=r["up_vol_gt_down_vol"],
+                inst_accumulation_days_20d=r["inst_accumulation_days_20d"],
+                breakout_volume_surge=r["breakout_volume_surge"],
+                latest_eps_yoy_pct=latest_eps,
+                latest_sales_yoy_pct=latest_sales,
+                eps_yoy_history=fund.eps_yoy_quarters,
+                sales_yoy_history=fund.sales_yoy_quarters,
+                margin_history=fund.margin_quarters,
+                eps_50_plus=eps_50_plus,
+                code_33=code_33,
+                recent_eps_beats=fund.recent_eps_beats,
+                fundamentals_provider=fund.provider_used,
+                drive_score=round(score, 1),
+            )
+        )
+
+    # I: Sector grouping & true leader ranking among finalists
+    sectors: Dict[str, List[StockScreenResult]] = {}
+    for res in results:
+        sectors.setdefault(res.sector, []).append(res)
+
+    for _sec, group in sectors.items():
+        group.sort(
+            key=lambda x: (
+                x.rs_rating,
+                -x.dist_from_52w_high_pct,
+                x.prior_gain_pct,
+                x.latest_eps_yoy_pct if x.latest_eps_yoy_pct is not None else -999.0,
+            ),
+            reverse=True,
+        )
+        for idx, item in enumerate(group, start=1):
+            item.sector_rank = idx
+            item.is_sector_leader = idx == 1 and item.uptrend_template_pass and item.rs_pass
+
+    results.sort(key=lambda x: x.drive_score, reverse=True)
+    stats["elapsed_seconds"] = round(time.time() - t0, 1)
+    return market, results, tech_rows, stats
+
 
 
 def generate_demo_data() -> Tuple[pd.DataFrame, Dict[str, pd.DataFrame], Dict[str, StockFundamentals]]:
@@ -986,9 +1497,14 @@ def _fmt_trend(vals: List[float]) -> str:
     return " -> ".join(f"{v:+.1f}%" for v in vals)
 
 
-def print_report(market: MarketTimingResult, results: List[StockScreenResult]) -> None:
+def print_report(
+    market: MarketTimingResult,
+    results: List[StockScreenResult],
+    universe_stats: Optional[Dict[str, Any]] = None,
+    top_n: int = 50,
+) -> None:
     print("=" * 78)
-    print("DRIVE MOMENTUM STOCK SCREENER REPORT (v2)")
+    print("DRIVE MOMENTUM STOCK SCREENER REPORT (v2 - Full US Market)")
     print("=" * 78)
     print(
         f"[D] Market Timing ({market.benchmark} as of {market.as_of_date}): "
@@ -1005,18 +1521,37 @@ def print_report(market: MarketTimingResult, results: List[StockScreenResult]) -
     )
     print("-" * 78)
 
-    qualified = [r for r in results if r.uptrend_template_pass]
-    print(
-        f"Screened {len(results)} stocks -> {len(qualified)} passed Uptrend Template (D)"
-    )
+    if universe_stats:
+        print(f"Universe: {universe_stats['universe_label']}")
+        print(
+            f"Funnel  : {universe_stats['universe_total']:,} listed tickers"
+            f" -> {universe_stats['downloaded_count']:,} with >=221d OHLCV"
+            f" -> {universe_stats['eligible_count']:,} eligible "
+            f"(Close>=${universe_stats['min_price']:g}, 50dAvgVol>={int(universe_stats['min_avg_vol']):,})"
+        )
+        print(
+            f"Signals : {universe_stats['uptrend_pass_count']:,} passed Uptrend Template (D) | "
+            f"{universe_stats['uptrend_and_rs80_count']:,} passed Uptrend + RS>=80 (D+R) | "
+            f"{universe_stats['fundamentals_count']:,} enriched with Fundamentals (I+E) "
+            f"in {universe_stats['elapsed_seconds']}s"
+        )
+    else:
+        qualified = [r for r in results if r.uptrend_template_pass]
+        print(
+            f"Screened {len(results)} stocks -> {len(qualified)} passed Uptrend Template (D)"
+        )
+
+    display_results = results[:top_n] if top_n > 0 else results
+    if len(results) > len(display_results):
+        print(f"Showing Top {len(display_results)} of {len(results)} enriched stocks (full list in CSV):")
     print("-" * 78)
 
-    for r in results:
+    for rank, r in enumerate(display_results, start=1):
         leader_tag = " [SECTOR #1 LEADER]" if r.is_sector_leader else ""
         breakout_tag = " [BREAKOUT +50% VOL!]" if r.breakout_volume_surge else ""
         code33_tag = " [CODE 33]" if r.code_33 else ""
         print(
-            f"{r.ticker:<10} | Score: {r.drive_score:>5.1f} | Sector: {r.sector} (#{r.sector_rank})"
+            f"#{rank:<3} {r.ticker:<8} | Score: {r.drive_score:>5.1f} | Sector: {r.sector} (#{r.sector_rank})"
             f"{leader_tag}{breakout_tag}{code33_tag}"
         )
         print(
@@ -1057,6 +1592,7 @@ def export_csv(results: List[StockScreenResult], output_path: Path) -> None:
             "uptrend_template_pass": r.uptrend_template_pass,
             "rs_rating": r.rs_rating,
             "rs_line_new_high": r.rs_line_new_high,
+            "return_12m_pct": r.return_12m_pct,
             "prior_gain_pct": r.prior_gain_pct,
             "mvp_status": r.mvp_status,
             "inst_accumulation_days_20d": r.inst_accumulation_days_20d,
@@ -1073,7 +1609,90 @@ def export_csv(results: List[StockScreenResult], output_path: Path) -> None:
         for r in results
     ]
     pd.DataFrame(rows).to_csv(output_path, index=False, encoding="utf-8-sig")
-    print(f"Saved screening results to: {output_path}")
+    print(f"Saved screening results ({len(rows)} rows) to: {output_path}")
+
+
+def export_all_technicals_csv(tech_rows: List[Dict[str, Any]], output_path: Path) -> None:
+    rows = [
+        {
+            "ticker": r["ticker"],
+            "tech_score": r["tech_score"],
+            "uptrend_template_pass": r["uptrend_template_pass"],
+            "rs_rating": r["rs_rating"],
+            "rs_pass": r["rs_pass"],
+            "rs_line_new_high": r["rs_line_new_high"],
+            "close": r["close"],
+            "avg_vol_50": int(r["avg_vol_50"]),
+            "high_52w": r["high_52w"],
+            "dist_from_52w_high_pct": r["dist_from_52w_high_pct"],
+            "sma_50": r["sma_50"],
+            "sma_200": r["sma_200"],
+            "return_12m_pct": r["return_12m_pct"],
+            "prior_gain_pct": r["prior_gain_pct"],
+            "mvp_status": r["mvp_status"],
+            "inst_accumulation_days_20d": r["inst_accumulation_days_20d"],
+            "breakout_volume_surge": r["breakout_volume_surge"],
+        }
+        for r in tech_rows
+    ]
+    pd.DataFrame(rows).to_csv(output_path, index=False, encoding="utf-8-sig")
+    print(f"Saved full-market technical results ({len(rows)} rows) to: {output_path}")
+
+
+def export_markdown_summary(
+    market: MarketTimingResult,
+    results: List[StockScreenResult],
+    output_path: Path,
+    universe_stats: Optional[Dict[str, Any]] = None,
+    top_n: int = 50,
+) -> None:
+    lines: List[str] = [
+        "## DRIVE Momentum Stock Screener Report (v2)",
+        "",
+        f"### Market Timing (`{market.benchmark}` as of {market.as_of_date}): **{market.status_label}**",
+        f"- **Close**: `{market.close}` | **20-SMA**: `{market.sma_20}` ({'Above' if market.above_sma_20 else 'Below'})",
+        f"- **Distribution Days (1M)**: `{market.distribution_days_1m}/4` | **FTD**: `{'Yes (' + str(market.ftd_date) + ')' if market.ftd_detected else 'No'}` | **MACD Bullish**: `{'Yes' if market.macd_bullish else 'No'}`",
+        "",
+    ]
+
+    if universe_stats:
+        lines.extend([
+            "### Full-Market Screening Funnel",
+            f"- **Universe**: {universe_stats['universe_label']}",
+            f"- **Listed Tickers**: `{universe_stats['universe_total']:,}` -> **>=221d OHLCV**: `{universe_stats['downloaded_count']:,}` -> **Eligible**: `{universe_stats['eligible_count']:,}` (Close >= `${universe_stats['min_price']:g}`, 50d Avg Vol >= `{int(universe_stats['min_avg_vol']):,}`)",
+            f"- **Uptrend PASS (D)**: `{universe_stats['uptrend_pass_count']:,}` | **Uptrend + RS >= 80 (D+R)**: `{universe_stats['uptrend_and_rs80_count']:,}` | **Fundamentals Enriched (I+E)**: `{universe_stats['fundamentals_count']:,}` | **Runtime**: `{universe_stats['elapsed_seconds']}s`",
+            "",
+        ])
+
+    display_results = results[:top_n] if top_n > 0 else results
+    lines.extend([
+        f"### Top {len(display_results)} DRIVE Candidates",
+        "",
+        "| # | Ticker | Score | Sector | Close | Dist 52W H | Uptrend | RS | 12M Ret | MVP | EPS YoY | Sales YoY | Tags |",
+        "|---:|:---|---:|:---|---:|---:|:---:|---:|---:|:---|---:|---:|:---|",
+    ])
+
+    for rank, r in enumerate(display_results, start=1):
+        tags = []
+        if r.is_sector_leader:
+            tags.append("Leader #1")
+        if r.breakout_volume_surge:
+            tags.append("Breakout Vol")
+        if r.code_33:
+            tags.append("Code 33")
+        if r.rs_line_new_high:
+            tags.append("RS New High")
+        eps_s = f"{r.latest_eps_yoy_pct:+.1f}%" if r.latest_eps_yoy_pct is not None else "N/A"
+        sales_s = f"{r.latest_sales_yoy_pct:+.1f}%" if r.latest_sales_yoy_pct is not None else "N/A"
+        mvp_short = r.mvp_status.split(" ")[0]
+        lines.append(
+            f"| {rank} | **{r.ticker}** | {r.drive_score:.1f} | {r.sector} (#{r.sector_rank}) | "
+            f"{r.close:.2f} | {r.dist_from_52w_high_pct:.1f}% | {'PASS' if r.uptrend_template_pass else 'FAIL'} | "
+            f"{r.rs_rating} | {r.return_12m_pct:+.1f}% | {mvp_short} | {eps_s} | {sales_s} | {', '.join(tags)} |"
+        )
+
+    output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(f"Saved Markdown summary to: {output_path}")
 
 
 # ---------------------------------------------------------------------------
@@ -1082,7 +1701,7 @@ def export_csv(results: List[StockScreenResult], output_path: Path) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Automated DRIVE Momentum Stock Screening Framework (v2)"
+        description="Automated DRIVE Momentum Stock Screening Framework (v2 - Full US Market Default)"
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument(
@@ -1096,22 +1715,64 @@ def parse_args() -> argparse.Namespace:
         help="Fetch live market data from free financial providers.",
     )
     parser.add_argument(
+        "--universe",
+        choices=["us_all", "sp500", "nasdaq100", "default10"],
+        default="us_all",
+        help="Built-in stock universe for --live mode (default: us_all = Full US Stock Market).",
+    )
+    parser.add_argument(
         "--tickers",
         type=str,
-        default="NVDA,AVGO,TSM,TSLA,MSTR,AMR,HCC,HIMS,PLTR,SMCI",
-        help="Comma-separated list of tickers for --live mode.",
+        default=None,
+        help="Optional comma-separated ticker list (overrides --universe).",
     )
     parser.add_argument(
         "--tickers-file",
         type=Path,
         default=None,
-        help="Optional text file with one ticker per line.",
+        help="Optional text file with one ticker per line (overrides --universe).",
     )
     parser.add_argument(
         "--benchmark",
         type=str,
         default="SPY",
         help="Market benchmark ticker for Market Timing & RS Line (default: SPY).",
+    )
+    parser.add_argument(
+        "--min-price",
+        type=float,
+        default=None,
+        help="Minimum closing price filter (default: 5.0 for market universes, 0 for custom lists).",
+    )
+    parser.add_argument(
+        "--min-avg-vol",
+        type=float,
+        default=None,
+        help="Minimum 50-day average volume filter (default: 100000 for market universes, 0 for custom lists).",
+    )
+    parser.add_argument(
+        "--max-fundamentals",
+        type=int,
+        default=120,
+        help="Max top technical finalists to enrich with multi-quarter fundamentals in Stage 2 (0 = all, default: 120).",
+    )
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=150,
+        help="Ticker batch size for yfinance OHLCV downloads (default: 150).",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=5,
+        help="Concurrent worker threads for Stage 2 fundamental fetching (default: 5).",
+    )
+    parser.add_argument(
+        "--top",
+        type=int,
+        default=50,
+        help="Max stocks to display in console report and Markdown summary (0 = all, default: 50).",
     )
     parser.add_argument(
         "--fundamentals-provider",
@@ -1135,7 +1796,19 @@ def parse_args() -> argparse.Namespace:
         "--output",
         type=Path,
         default=Path("drive_screening_results.csv"),
-        help="Output CSV file path.",
+        help="Output CSV file path for full 5-pillar DRIVE results.",
+    )
+    parser.add_argument(
+        "--all-technicals-output",
+        type=Path,
+        default=None,
+        help="Optional CSV path to export Stage 1 full-market technicals & RS Ratings for ALL eligible stocks.",
+    )
+    parser.add_argument(
+        "--markdown-summary",
+        type=Path,
+        default=None,
+        help="Optional Markdown summary file path (e.g. for GitHub Actions Job Summary).",
     )
     return parser.parse_args()
 
@@ -1145,33 +1818,57 @@ def main() -> None:
 
     if args.demo:
         bench_df, stock_data, fundamentals = generate_demo_data()
-        benchmark_name = "SPY_DEMO"
-    else:
-        if args.tickers_file and args.tickers_file.exists():
-            tickers = [
-                line.strip().upper()
-                for line in args.tickers_file.read_text(encoding="utf-8").splitlines()
-                if line.strip() and not line.strip().startswith("#")
-            ]
-        else:
-            tickers = [t.strip().upper() for t in args.tickers.split(",") if t.strip()]
-        bench_df, stock_data, fundamentals = load_live_data(
-            tickers,
-            benchmark=args.benchmark,
-            provider=args.fundamentals_provider,
-            av_api_key=args.av_key,
-            finnhub_api_key=args.finnhub_key,
+        market, results = run_drive_screener(
+            stock_data=stock_data,
+            benchmark_df=bench_df,
+            fundamentals=fundamentals,
+            benchmark_name="SPY_DEMO",
         )
-        benchmark_name = args.benchmark
+        print_report(market, results, top_n=args.top)
+        export_csv(results, args.output)
+        if args.markdown_summary:
+            export_markdown_summary(market, results, args.markdown_summary, top_n=args.top)
+        return
 
-    market, results = run_drive_screener(
-        stock_data=stock_data,
-        benchmark_df=bench_df,
-        fundamentals=fundamentals,
-        benchmark_name=benchmark_name,
+    tickers, universe_label, is_custom = resolve_universe(
+        universe=args.universe,
+        tickers_arg=args.tickers,
+        tickers_file=args.tickers_file,
     )
-    print_report(market, results)
+    min_price = args.min_price if args.min_price is not None else (0.0 if is_custom else 5.0)
+    min_avg_vol = args.min_avg_vol if args.min_avg_vol is not None else (0.0 if is_custom else 100_000.0)
+
+    print(
+        f"[Init] Resolved universe: {universe_label} ({len(tickers):,} tickers)",
+        file=sys.stderr,
+        flush=True,
+    )
+
+    market, results, tech_rows, stats = run_two_stage_live_screener(
+        tickers=tickers,
+        universe_label=universe_label,
+        benchmark=args.benchmark,
+        provider=args.fundamentals_provider,
+        av_api_key=args.av_key,
+        finnhub_api_key=args.finnhub_key,
+        batch_size=args.batch_size,
+        min_price=min_price,
+        min_avg_vol=min_avg_vol,
+        max_fundamentals=args.max_fundamentals,
+        workers=args.workers,
+    )
+    print_report(market, results, universe_stats=stats, top_n=args.top)
     export_csv(results, args.output)
+    if args.all_technicals_output and tech_rows:
+        export_all_technicals_csv(tech_rows, args.all_technicals_output)
+    if args.markdown_summary:
+        export_markdown_summary(
+            market,
+            results,
+            args.markdown_summary,
+            universe_stats=stats,
+            top_n=args.top,
+        )
 
 
 if __name__ == "__main__":

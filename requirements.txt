@@ -3,3 +3,4 @@ numpy>=1.24.0
 yfinance>=0.2.40
 yahooquery>=2.3.7
 requests>=2.31.0
+lxml>=4.9.0

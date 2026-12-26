@@ -10,14 +10,35 @@ on:
         options:
           - live
           - demo
+      universe:
+        description: "Built-in stock universe (ignored if custom tickers are provided)"
+        type: choice
+        default: us_all
+        options:
+          - us_all
+          - sp500
+          - nasdaq100
+          - default10
       tickers:
-        description: "Comma-separated tickers (used in live mode)"
+        description: "Optional comma-separated custom tickers (leave empty to use built-in Full US Market)"
         type: string
-        default: "NVDA,AVGO,TSM,TSLA,MSTR,AMR,HCC,HIMS,PLTR,SMCI"
+        default: ""
       benchmark:
         description: "Market benchmark ticker"
         type: string
         default: "SPY"
+      min_price:
+        description: "Minimum stock price for market scan (default: 5.0)"
+        type: string
+        default: "5.0"
+      min_avg_vol:
+        description: "Minimum 50-day avg volume for market scan (default: 100000)"
+        type: string
+        default: "100000"
+      max_fundamentals:
+        description: "Top technical finalists to enrich with multi-quarter fundamentals (default: 120)"
+        type: string
+        default: "120"
       fundamentals_provider:
         description: "Fundamentals data provider"
         type: choice
@@ -35,8 +56,9 @@ permissions:
 
 jobs:
   screen:
-    name: Run DRIVE Screener v2
+    name: Run DRIVE Screener v2 (Full US Market)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -56,32 +78,58 @@ jobs:
       - name: Run DRIVE Screener
         env:
           RUN_MODE: ${{ inputs.mode || 'live' }}
-          TICKERS: ${{ inputs.tickers || 'NVDA,AVGO,TSM,TSLA,MSTR,AMR,HCC,HIMS,PLTR,SMCI' }}
+          UNIVERSE: ${{ inputs.universe || 'us_all' }}
+          TICKERS: ${{ inputs.tickers || '' }}
           BENCHMARK: ${{ inputs.benchmark || 'SPY' }}
+          MIN_PRICE: ${{ inputs.min_price || '5.0' }}
+          MIN_AVG_VOL: ${{ inputs.min_avg_vol || '100000' }}
+          MAX_FUNDAMENTALS: ${{ inputs.max_fundamentals || '120' }}
           PROVIDER: ${{ inputs.fundamentals_provider || 'auto' }}
         run: |
           set -o pipefail
           if [ "$RUN_MODE" = "demo" ]; then
-            python drive_screener-v2.py --demo --output drive_screening_results.csv | tee report.txt
-          else
+            python drive_screener-v2.py \
+              --demo \
+              --output drive_screening_results.csv \
+              --markdown-summary summary.md | tee report.txt
+          elif [ -n "$TICKERS" ]; then
             python drive_screener-v2.py \
               --live \
               --tickers "$TICKERS" \
               --benchmark "$BENCHMARK" \
               --fundamentals-provider "$PROVIDER" \
-              --output drive_screening_results.csv | tee report.txt
+              --output drive_screening_results.csv \
+              --all-technicals-output drive_all_us_technicals.csv \
+              --markdown-summary summary.md | tee report.txt
+          else
+            python drive_screener-v2.py \
+              --live \
+              --universe "$UNIVERSE" \
+              --benchmark "$BENCHMARK" \
+              --min-price "$MIN_PRICE" \
+              --min-avg-vol "$MIN_AVG_VOL" \
+              --max-fundamentals "$MAX_FUNDAMENTALS" \
+              --fundamentals-provider "$PROVIDER" \
+              --top 50 \
+              --output drive_screening_results.csv \
+              --all-technicals-output drive_all_us_technicals.csv \
+              --markdown-summary summary.md | tee report.txt
           fi
 
       - name: Publish Report to Job Summary
-        if: always() && hashFiles('report.txt') != ''
+        if: always()
         run: |
-          {
-            echo "## DRIVE Momentum Stock Screener Report"
-            echo ""
-            echo '```text'
-            cat report.txt
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -f summary.md ]; then
+            cat summary.md >> "$GITHUB_STEP_SUMMARY"
+          elif [ -f report.txt ]; then
+            {
+              echo "## DRIVE Momentum Stock Screener Report"
+              echo ""
+              echo '```text'
+              cat report.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Upload Screening Results Artifact
         if: always() && hashFiles('drive_screening_results.csv') != ''
@@ -90,5 +138,7 @@ jobs:
           name: drive-screening-results-${{ github.run_number }}
           path: |
             drive_screening_results.csv
+            drive_all_us_technicals.csv
             report.txt
+            summary.md
           retention-days: 30

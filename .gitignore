@@ -6,4 +6,5 @@ venv/
 .env
 *.csv
 report.txt
+summary.md
 .DS_Store
