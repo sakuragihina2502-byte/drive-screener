@@ -2,6 +2,7 @@
 
 import importlib.util
 from pathlib import Path
+import sys
 import unittest
 
 import numpy as np
@@ -13,6 +14,7 @@ def _load_screener_module():
     spec = importlib.util.spec_from_file_location("drive_screener_v2", path)
     module = importlib.util.module_from_spec(spec)
     assert spec and spec.loader
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
