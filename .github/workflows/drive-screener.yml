@@ -1,0 +1,94 @@
+name: DRIVE Momentum Stock Screener
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Execution mode"
+        type: choice
+        default: live
+        options:
+          - live
+          - demo
+      tickers:
+        description: "Comma-separated tickers (used in live mode)"
+        type: string
+        default: "NVDA,AVGO,TSM,TSLA,MSTR,AMR,HCC,HIMS,PLTR,SMCI"
+      benchmark:
+        description: "Market benchmark ticker"
+        type: string
+        default: "SPY"
+      fundamentals_provider:
+        description: "Fundamentals data provider"
+        type: choice
+        default: auto
+        options:
+          - auto
+          - yfinance
+          - yahooquery
+  schedule:
+    # Mon-Fri at 21:30 UTC (after US market close: 16:30 EST / 17:30 EDT)
+    - cron: "30 21 * * 1-5"
+
+permissions:
+  contents: read
+
+jobs:
+  screen:
+    name: Run DRIVE Screener v2
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run DRIVE Screener
+        env:
+          RUN_MODE: ${{ inputs.mode || 'live' }}
+          TICKERS: ${{ inputs.tickers || 'NVDA,AVGO,TSM,TSLA,MSTR,AMR,HCC,HIMS,PLTR,SMCI' }}
+          BENCHMARK: ${{ inputs.benchmark || 'SPY' }}
+          PROVIDER: ${{ inputs.fundamentals_provider || 'auto' }}
+        run: |
+          set -o pipefail
+          if [ "$RUN_MODE" = "demo" ]; then
+            python drive_screener-v2.py --demo --output drive_screening_results.csv | tee report.txt
+          else
+            python drive_screener-v2.py \
+              --live \
+              --tickers "$TICKERS" \
+              --benchmark "$BENCHMARK" \
+              --fundamentals-provider "$PROVIDER" \
+              --output drive_screening_results.csv | tee report.txt
+          fi
+
+      - name: Publish Report to Job Summary
+        if: always() && hashFiles('report.txt') != ''
+        run: |
+          {
+            echo "## DRIVE Momentum Stock Screener Report"
+            echo ""
+            echo '```text'
+            cat report.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Screening Results Artifact
+        if: always() && hashFiles('drive_screening_results.csv') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: drive-screening-results-${{ github.run_number }}
+          path: |
+            drive_screening_results.csv
+            report.txt
+          retention-days: 30
