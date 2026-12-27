@@ -1,4 +1,4 @@
-"""Unit tests for the 4-pillar Rank-of-Ranks RS Rating algorithm in drive_screener-v2.py."""
+"""Unit tests for the 5-pillar DRIVE improvements & 4-pillar Rank-of-Ranks RS Rating."""
 
 import importlib.util
 from pathlib import Path
@@ -19,7 +19,7 @@ def _load_screener_module():
     return module
 
 
-class TestRankOfRanksRS(unittest.TestCase):
+class TestDriveFivePillarImprovements(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.mod = _load_screener_module()
@@ -40,36 +40,26 @@ class TestRankOfRanksRS(unittest.TestCase):
         for horizon, spec in weights.items():
             total = sum(w for _, w in spec)
             self.assertAlmostEqual(total, 1.0, places=6, msg=f"{horizon} weights must sum to 1.0")
-        # 12M must balance 1M-3M = 50% and 6M-12M = 50%
         near_12m = sum(w for lb, w in weights["12m"] if lb <= 63)
         far_12m = sum(w for lb, w in weights["12m"] if lb > 63)
         self.assertAlmostEqual(near_12m, 0.50, places=6)
         self.assertAlmostEqual(far_12m, 0.50, places=6)
 
     def test_pillar3_and_pillar4_outlier_resistance_and_stepdown(self):
-        """
-        Verify that a +500% past outlier that drops -40% in the last month:
-          1) Cannot stay pinned at RS 99 (drops well below a steady uptrend leader)
-          2) Shows a visible step-down rolling RS trajectory and triggers Step-Down Warning
-        """
         rng = np.random.default_rng(7)
         dates = pd.bdate_range(end="2026-12-24", periods=340)
         n = len(dates)
 
         prices = {}
-        # 48 background peers spanning gentle downtrends to moderate uptrends
         drifts = np.linspace(-0.0008, 0.0014, 48)
         for i, d in enumerate(drifts):
             rets = rng.normal(d, 0.006, size=n)
             prices[f"PEER_{i:02d}"] = 50.0 * np.cumprod(1.0 + rets)
 
-        # Steady leader: consistent strong gains across all lookbacks
-        steady_rets = np.full(n, 0.0024)
-        prices["STEADY_LEADER"] = 50.0 * np.cumprod(1.0 + steady_rets)
+        prices["STEADY_LEADER"] = 50.0 * np.cumprod(1.0 + np.full(n, 0.0024))
 
-        # Extreme past outlier that rallied +600% over first ~315 days, then crashed ~-42% over last 25 days
         crash_rets = np.full(n, 0.0062)
-        crash_rets[-25:] = -0.022  # ~-42.6% drawdown over last ~5 weeks
+        crash_rets[-25:] = -0.022
         prices["CRASH_OUTLIER"] = 50.0 * np.cumprod(1.0 + crash_rets)
 
         panel = pd.DataFrame(prices, index=dates)
@@ -78,23 +68,115 @@ class TestRankOfRanksRS(unittest.TestCase):
         steady_info = self.mod.extract_rs_snapshot_and_trajectory("STEADY_LEADER", rs_panels)
         crash_info = self.mod.extract_rs_snapshot_and_trajectory("CRASH_OUTLIER", rs_panels)
 
-        # Verify CRASH_OUTLIER still had massive 12M return (> +200%), yet Rank-of-Ranks penalizes it sharply!
-        crash_12m_ret = (panel["CRASH_OUTLIER"].iloc[-1] / panel["CRASH_OUTLIER"].iloc[-253]) - 1.0
-        steady_12m_ret = (panel["STEADY_LEADER"].iloc[-1] / panel["STEADY_LEADER"].iloc[-253]) - 1.0
-        self.assertGreater(crash_12m_ret, steady_12m_ret)
-
-        # Pillar 3: Steady leader outranks crashing outlier in Rank-of-Ranks RS_12M and RS_3M
         self.assertGreater(steady_info["rs_rating"], crash_info["rs_rating"])
         self.assertGreaterEqual(steady_info["rs_rating"], 95)
         self.assertLess(crash_info["rs_rating"], 80)
         self.assertLess(crash_info["rs_3m"], 15)
-
-        # Pillar 4: Rolling trajectory catches the step-down from former 99 leader!
         self.assertGreaterEqual(crash_info["rs_1m_ago"], 95)
         self.assertGreater(crash_info["rs_1m_ago"], crash_info["rs_2w_ago"])
         self.assertGreater(crash_info["rs_2w_ago"], crash_info["rs_1w_ago"])
         self.assertGreater(crash_info["rs_1w_ago"], crash_info["rs_rating"])
         self.assertEqual(crash_info["rs_trend"], "Step-Down Warning")
+
+    def test_d_distribution_day_five_percent_expiration_and_power_trend(self):
+        dates = pd.bdate_range(end="2026-12-24", periods=80)
+        close = np.linspace(100.0, 110.0, 80)
+        vol = np.full(80, 10_000_000.0)
+        # Inject a distribution day 15 sessions ago, then rally +8% above it so it MUST expire
+        close[-16] = 104.0
+        close[-15] = 103.0  # -0.96% drop
+        vol[-15] = 14_000_000.0  # higher volume
+        close[-14:] = np.linspace(105.0, 115.0, 14)  # > 103 * 1.05 = 108.15 -> expires!
+        df = pd.DataFrame(
+            {
+                "Open": close * 0.998,
+                "High": close * 1.005,
+                "Low": close * 0.995,
+                "Close": close,
+                "Volume": vol,
+            },
+            index=dates,
+        )
+        res = self.mod.evaluate_market_timing(df, benchmark="SPY")
+        self.assertEqual(res.distribution_days_1m, 0)
+        self.assertGreaterEqual(res.expired_dist_days, 1)
+        self.assertTrue(res.power_trend)
+        self.assertTrue(res.buy_window_open)
+
+    def test_v_pocket_pivot_vcp_and_atr_extension(self):
+        dates = pd.bdate_range(end="2026-12-24", periods=280)
+        bench_close = np.linspace(500.0, 520.0, 280)
+        bench_df = pd.DataFrame(
+            {"Close": bench_close, "High": bench_close * 1.005, "Low": bench_close * 0.995, "Volume": np.full(280, 5e7)},
+            index=dates,
+        )
+
+        # Construct a clean Stage 2 stock with tight VCP consolidation and a Pocket Pivot on the final bar
+        close = np.linspace(50.0, 100.0, 280)
+        # Tight 10-day shelf around 99.5-100.5 with volume dry-up
+        close[-11:-1] = np.array([100.0, 99.6, 100.2, 99.8, 100.1, 99.7, 100.0, 99.9, 100.1, 99.8])
+        close[-1] = 101.2  # up day launching off 10MA (~99.9), <= 1.05 * 10MA
+        high = close * 1.008
+        low = close * 0.992
+        high[:-50] = close[:-50] * 1.035  # wider ATR earlier so ATR(10) < ATR(50)
+        low[:-50] = close[:-50] * 0.965
+        vol = np.full(280, 1_000_000.0)
+        vol[-10:-1] = 500_000.0  # VDU: 10d avg vol < 0.80 * 50d avg vol
+        vol[-1] = 900_000.0  # exceeds max down-day volume (500k) in prior 10 sessions -> Pocket Pivot!
+
+        stock_df = pd.DataFrame({"High": high, "Low": low, "Close": close, "Volume": vol}, index=dates)
+        tech = self.mod.analyze_stock_technicals("TEST_PP", stock_df, bench_df)
+        self.assertTrue(tech["uptrend_template_pass"])
+        self.assertTrue(tech["vcp_tight"])
+        self.assertTrue(tech["pocket_pivot"])
+        self.assertFalse(tech["is_extended"])
+
+        # Parabolic extension check: spike +40% in final 3 days -> must trigger is_extended=True
+        ext_close = close.copy()
+        ext_close[-3:] = [115.0, 128.0, 142.0]
+        ext_df = pd.DataFrame(
+            {"High": ext_close * 1.01, "Low": ext_close * 0.99, "Close": ext_close, "Volume": vol},
+            index=dates,
+        )
+        ext_tech = self.mod.analyze_stock_technicals("TEST_EXT", ext_df, bench_df)
+        self.assertTrue(ext_tech["is_extended"])
+        self.assertGreater(ext_tech["ext_from_50ma_atr"], 5.0)
+
+    def test_e_base_effect_guardrail_and_turnaround(self):
+        # Negative prior-year EPS turning positive should flag turnaround instead of +3400% YoY distortion
+        turnaround_series = [
+            ("2025-03-31", -0.10),
+            ("2025-06-30", -0.08),
+            ("2025-09-30", -0.05),
+            ("2025-12-31", -0.02),
+            ("2026-03-31", 0.01),
+            ("2026-06-30", 0.05),
+            ("2026-09-30", 0.12),
+            ("2026-12-31", 0.40),
+        ]
+        _, yoy, is_turn, skipped = self.mod.compute_yoy_growth_series_guarded(
+            turnaround_series, max_quarters=4, min_positive_base=0.05
+        )
+        self.assertEqual(yoy, [])
+        self.assertTrue(is_turn)
+        self.assertTrue(skipped)
+
+        # Clean positive base >= $0.05 computes exact YoY %
+        clean_series = [
+            ("2025-03-31", 0.50),
+            ("2025-06-30", 0.60),
+            ("2025-09-30", 0.70),
+            ("2025-12-31", 0.80),
+            ("2026-03-31", 0.75),
+            ("2026-06-30", 0.96),
+            ("2026-09-30", 1.19),
+            ("2026-12-31", 1.44),
+        ]
+        _, yoy_clean, is_turn_clean, _ = self.mod.compute_yoy_growth_series_guarded(
+            clean_series, max_quarters=4, min_positive_base=0.05
+        )
+        self.assertFalse(is_turn_clean)
+        self.assertEqual(yoy_clean, [50.0, 60.0, 70.0, 80.0])
 
 
 if __name__ == "__main__":

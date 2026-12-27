@@ -70,12 +70,16 @@ class MarketTimingResult:
     buy_window_open: bool
     sell_signal_on: bool
     status_label: str
+    expired_dist_days: int = 0
+    power_trend: bool = False
+    dist_window_days: int = 25
 
 
 @dataclass
 class StockFundamentals:
     ticker: str
     sector: str = "Unknown"
+    industry: str = "Unknown"
     eps_yoy_quarters: List[float] = field(default_factory=list)       # oldest -> newest (%)
     sales_yoy_quarters: List[float] = field(default_factory=list)     # oldest -> newest (%)
     margin_quarters: List[float] = field(default_factory=list)        # oldest -> newest (%)
@@ -83,6 +87,11 @@ class StockFundamentals:
     annual_eps_growth_2_3y: Optional[float] = None                    # (%)
     forward_eps_growth_1_2y: Optional[float] = None                   # (%)
     recent_eps_beats: int = 0
+    latest_eps_surprise_pct: Optional[float] = None
+    eps_turnaround: bool = False
+    eps_low_base_skipped: bool = False
+    days_to_earnings: Optional[int] = None
+    earnings_soon: bool = False
     provider_used: str = "None"
 
 
@@ -119,8 +128,15 @@ class StockScreenResult:
     drive_score: float
     sector_rank: int = 0
     is_sector_leader: bool = False
+    industry: str = "Unknown"
+    industry_group_rank: int = 0
+    industry_stock_rank: int = 0
+    is_industry_leader: bool = False
     peer_pool: str = "INSTITUTIONAL_STOCK"
     avg_dollar_vol_50: float = 0.0
+    sma_150: float = 0.0
+    low_52w: float = 0.0
+    above_52w_low_pct: float = 0.0
     rs_6m: Optional[int] = None
     rs_3m: Optional[int] = None
     rs_1w_ago: Optional[int] = None
@@ -131,10 +147,26 @@ class StockScreenResult:
     rs_delta_1m: Optional[int] = None
     rs_trend: str = "Neutral"
     rs_trajectory: str = ""
+    rs_new_high_before_price: bool = False
+    fip_id: Optional[float] = None
+    fip_label: str = "N/A"
+    atr_pct: float = 0.0
+    range_10d_pct: float = 0.0
+    vdu_ratio: float = 1.0
+    vcp_tight: bool = False
+    pocket_pivot: bool = False
+    up_down_vol_ratio_50: float = 1.0
+    ext_from_50ma_atr: float = 0.0
+    ext_from_21ema_atr: float = 0.0
+    is_extended: bool = False
+    latest_eps_surprise_pct: Optional[float] = None
+    eps_turnaround: bool = False
+    days_to_earnings: Optional[int] = None
+    earnings_soon: bool = False
 
 
 # ---------------------------------------------------------------------------
-# D: Market Timing Gatekeeper (Follow Through Day, Distribution Days, MACD)
+# D: Market Timing Gatekeeper (25d Dist Days w/ +5% Expiry, Day 4+ FTD, Power Trend)
 # ---------------------------------------------------------------------------
 
 def evaluate_market_timing(
@@ -142,20 +174,29 @@ def evaluate_market_timing(
     benchmark: str = "SPY",
 ) -> MarketTimingResult:
     """
-    Evaluate broader market direction using:
-      - Follow Through Day (FTD): gain >= 1.5% on higher volume than prior day.
-      - MACD (12, 26, 9): bullish crossover / MACD > Signal.
-      - Distribution Days: drop >= 0.2% on higher volume than prior day
-        within the last ~21 trading days (1 month).
-      - Sell Signal: >= 4 Distribution Days in 1 month OR close < 20-day SMA.
+    Evaluate broader market direction using upgraded IBD / DRIVE rules:
+      - Distribution Days (rolling 25 trading days):
+          drop <= -0.20% on higher volume than prior session.
+          Expires immediately if any subsequent close rallies >= +5.0% above that day's close.
+      - Follow-Through Day (FTD — Day 4+ Rally Attempt):
+          gain >= +1.25% on higher volume at least 4 trading days after the recent swing low,
+          without undercutting that swing low.
+      - Power Trend:
+          Low > EMA(21) for >= 10 consecutive days, EMA(21) > SMA(50) for >= 5 consecutive days,
+          SMA(50) rising, and current bar closing higher.
+      - Sell Signal: >= 5 active (unexpired) Distribution Days in 25d OR close < 20-day SMA.
     """
     df = index_df.copy().sort_index()
-    close = df["Close"]
-    vol = df["Volume"]
+    close = df["Close"].astype(float)
+    vol = df["Volume"].astype(float)
+    low = df["Low"].astype(float) if "Low" in df.columns else close
+    open_ = df["Open"].astype(float) if "Open" in df.columns else close
 
     df["pct_chg"] = close.pct_change() * 100.0
     df["vol_up"] = vol > vol.shift(1)
     df["sma_20"] = close.rolling(20).mean()
+    df["ema_21"] = close.ewm(span=21, adjust=False).mean()
+    df["sma_50"] = close.rolling(50).mean()
 
     ema12 = close.ewm(span=12, adjust=False).mean()
     ema26 = close.ewm(span=26, adjust=False).mean()
@@ -163,26 +204,64 @@ def evaluate_market_timing(
     signal = macd.ewm(span=9, adjust=False).mean()
     macd_bullish = bool(macd.iloc[-1] > signal.iloc[-1])
 
-    recent = df.tail(21)
-    dist_mask = (recent["pct_chg"] <= -0.2) & recent["vol_up"]
-    dist_days = int(dist_mask.sum())
+    # Rolling 25-trading-day Distribution Days with +5% rally expiration
+    recent_25 = df.tail(25)
+    raw_dist_mask = (recent_25["pct_chg"] <= -0.20) & recent_25["vol_up"]
+    active_dist_days = 0
+    expired_dist_days = 0
+    r25_closes = recent_25["Close"].astype(float).values
+    for idx_pos in range(len(recent_25)):
+        if not bool(raw_dist_mask.iloc[idx_pos]):
+            continue
+        dist_close = float(r25_closes[idx_pos])
+        future_closes = r25_closes[idx_pos + 1 :]
+        if len(future_closes) > 0 and float(np.max(future_closes)) >= dist_close * 1.05:
+            expired_dist_days += 1
+        else:
+            active_dist_days += 1
 
-    ftd_mask = (recent["pct_chg"] >= 1.5) & recent["vol_up"]
-    ftd_detected = bool(ftd_mask.any())
-    ftd_date = (
-        str(recent.index[ftd_mask][-1].date())
-        if ftd_detected and hasattr(recent.index[ftd_mask][-1], "date")
-        else (str(recent.index[ftd_mask][-1]) if ftd_detected else None)
-    )
+    # Day 4+ Follow-Through Day detection after recent swing low (last 35 trading days)
+    recent_35 = df.tail(35)
+    ftd_detected = False
+    ftd_date: Optional[str] = None
+    if len(recent_35) >= 6:
+        r35_lows = (
+            recent_35["Low"].astype(float).values
+            if "Low" in recent_35.columns
+            else recent_35["Close"].astype(float).values
+        )
+        swing_low_pos = int(np.argmin(r35_lows[:-3]))  # low with >= 3 days after it
+        swing_low_val = float(r35_lows[swing_low_pos])
+        for pos in range(swing_low_pos + 4, len(recent_35)):
+            # Check swing low wasn't undercut between swing_low_pos+1 and pos
+            if float(np.min(r35_lows[swing_low_pos + 1 : pos + 1])) < swing_low_val:
+                continue
+            pct_i = float(recent_35["pct_chg"].iloc[pos])
+            vol_up_i = bool(recent_35["vol_up"].iloc[pos])
+            if pct_i >= 1.25 and vol_up_i:
+                ftd_detected = True
+                dt_idx = recent_35.index[pos]
+                ftd_date = str(dt_idx.date()) if hasattr(dt_idx, "date") else str(dt_idx)
+
+    # IBD Power Trend check
+    power_trend = False
+    if len(df) >= 52 and pd.notna(df["sma_50"].iloc[-1]) and pd.notna(df["sma_50"].iloc[-2]):
+        low_gt_ema21_10d = bool((low.tail(10) > df["ema_21"].tail(10)).all())
+        ema21_gt_sma50_5d = bool((df["ema_21"].tail(5) > df["sma_50"].tail(5)).all())
+        sma50_rising = bool(float(df["sma_50"].iloc[-1]) > float(df["sma_50"].iloc[-2]))
+        up_close = bool(float(close.iloc[-1]) >= float(open_.iloc[-1]) or float(df["pct_chg"].iloc[-1]) > 0)
+        power_trend = low_gt_ema21_10d and ema21_gt_sma50_5d and sma50_rising and up_close
 
     latest_close = float(close.iloc[-1])
     latest_sma20 = float(df["sma_20"].iloc[-1])
     above_sma20 = latest_close >= latest_sma20
 
-    sell_signal_on = (dist_days >= 4) or (not above_sma20)
-    buy_window_open = (not sell_signal_on) and (ftd_detected or macd_bullish)
+    sell_signal_on = (active_dist_days >= 5) or (not above_sma20)
+    buy_window_open = (not sell_signal_on) and (ftd_detected or macd_bullish or power_trend)
 
-    if buy_window_open:
+    if power_trend and buy_window_open:
+        status_label = "POWER TREND (BUY WINDOW OPEN)"
+    elif buy_window_open:
         status_label = "BUY WINDOW OPEN"
     elif sell_signal_on:
         status_label = "BUY WINDOW CLOSED (SELL SIGNAL ON)"
@@ -204,10 +283,13 @@ def evaluate_market_timing(
         ftd_detected=ftd_detected,
         ftd_date=ftd_date,
         macd_bullish=macd_bullish,
-        distribution_days_1m=dist_days,
+        distribution_days_1m=active_dist_days,
         buy_window_open=buy_window_open,
         sell_signal_on=sell_signal_on,
         status_label=status_label,
+        expired_dist_days=expired_dist_days,
+        power_trend=power_trend,
+        dist_window_days=25,
     )
 
 
@@ -280,25 +362,40 @@ def analyze_stock_technicals(
     stock_df: pd.DataFrame,
     benchmark_df: pd.DataFrame,
 ) -> Dict:
-    """Compute D (Uptrend Template), R (RS Line, 12m return), and V (Volume/MVP)."""
+    """
+    Compute upgraded D, R, and V quantitative signals:
+      - D: Full Minervini Stage 2 Trend Template (50/150/200 MAs, >=30% above 52W low, <=25% off 52W high)
+      - R: RS Line 52W new high, Blue Dot (RSNHBP), Frog-in-the-Pan smoothness (Information Discreteness)
+      - V: MVP (Ants), VCP tightness & Volume Dry-Up, Pocket Pivot, 50d Up/Down Vol Ratio,
+           and ATR extension risk guardrail from 50MA / 21EMA
+    """
     required_cols = {"Close", "High", "Volume"}
     if not required_cols.issubset(stock_df.columns):
         raise ValueError(f"{ticker}: missing required OHLCV columns")
 
-    df = stock_df[["Close", "High", "Volume"]].dropna().sort_index()
+    cols_to_keep = ["Close", "High", "Volume"] + (["Low"] if "Low" in stock_df.columns else [])
+    df = stock_df[cols_to_keep].dropna().sort_index()
     if len(df) < 221:
         raise ValueError(f"{ticker}: need at least 221 trading days, got {len(df)}")
 
     close = df["Close"].astype(float)
     high = df["High"].astype(float)
+    low = df["Low"].astype(float) if "Low" in df.columns else close
     vol = df["Volume"].astype(float)
 
+    sma_10 = close.rolling(10).mean()
+    ema_21 = close.ewm(span=21, adjust=False).mean()
     sma_50 = close.rolling(50).mean()
+    sma_150 = close.rolling(150).mean()
     sma_200 = close.rolling(200).mean()
     vol_50 = vol.rolling(50).mean()
 
     latest_close = float(close.iloc[-1])
+    latest_low = float(low.iloc[-1])
+    latest_sma10 = float(sma_10.iloc[-1])
+    latest_ema21 = float(ema_21.iloc[-1])
     latest_sma50 = float(sma_50.iloc[-1])
+    latest_sma150 = float(sma_150.iloc[-1])
     latest_sma200 = float(sma_200.iloc[-1])
     prev_sma50 = float(sma_50.iloc[-21])
     prev_sma200 = float(sma_200.iloc[-21])
@@ -306,6 +403,7 @@ def analyze_stock_technicals(
     if (
         latest_close <= 0
         or pd.isna(latest_sma50)
+        or pd.isna(latest_sma150)
         or pd.isna(latest_sma200)
         or pd.isna(prev_sma50)
         or pd.isna(prev_sma200)
@@ -314,32 +412,45 @@ def analyze_stock_technicals(
 
     window_52w = min(252, len(df))
     high_52w = float(high.tail(window_52w).max())
-    if high_52w <= 0 or pd.isna(high_52w):
-        raise ValueError(f"{ticker}: invalid 52-week high")
+    low_52w = float(low.tail(window_52w).min())
+    if high_52w <= 0 or pd.isna(high_52w) or low_52w <= 0 or pd.isna(low_52w):
+        raise ValueError(f"{ticker}: invalid 52-week range")
     dist_52w_pct = ((high_52w - latest_close) / high_52w) * 100.0
+    above_52w_low_pct = ((latest_close - low_52w) / low_52w) * 100.0
 
-    c1_above_50 = latest_close > latest_sma50
-    c2_50_above_200 = latest_sma50 > latest_sma200
-    c3_mas_rising = (latest_sma50 > prev_sma50) and (latest_sma200 > prev_sma200)
-
-    last_50 = df.tail(50).copy()
-    last_50["ret"] = last_50["Close"].pct_change()
-    up_vol = last_50.loc[last_50["ret"] > 0, "Volume"].mean()
-    down_vol = last_50.loc[last_50["ret"] < 0, "Volume"].mean()
-    c4_up_vol_gt_down = bool(
-        pd.notna(up_vol) and (pd.isna(down_vol) or up_vol > down_vol)
-    )
-    c5_near_52w_high = dist_52w_pct <= 25.0
+    # Minervini Full Stage 2 Trend Template (7 price/MA checks; 8th check is RS >= 70/80 in Pillar R)
+    c1_above_150_200 = (latest_close > latest_sma150) and (latest_close > latest_sma200)
+    c2_150_above_200 = latest_sma150 > latest_sma200
+    c3_mas_rising = (latest_sma200 > prev_sma200) and (latest_sma50 > prev_sma50)
+    c4_50_above_150_200 = (latest_sma50 > latest_sma150) and (latest_sma50 > latest_sma200)
+    c5_above_50 = latest_close > latest_sma50
+    c6_above_52w_low_30 = above_52w_low_pct >= 30.0
+    c7_near_52w_high_25 = dist_52w_pct <= 25.0
 
     uptrend_checks = {
-        "price_above_50ma": c1_above_50,
-        "ma50_above_ma200": c2_50_above_200,
+        "price_above_150_200ma": c1_above_150_200,
+        "ma150_above_ma200": c2_150_above_200,
         "mas_trending_up": c3_mas_rising,
-        "up_vol_gt_down_vol": c4_up_vol_gt_down,
-        "within_25pct_of_52w_high": c5_near_52w_high,
+        "ma50_above_150_200ma": c4_50_above_150_200,
+        "price_above_50ma": c5_above_50,
+        "at_least_30pct_above_52w_low": c6_above_52w_low_30,
+        "within_25pct_of_52w_high": c7_near_52w_high_25,
     }
     uptrend_pass = all(uptrend_checks.values())
 
+    # Standard 50-day Total Up/Down Volume Ratio (Sum Up Vol / Sum Down Vol)
+    last_50 = df.tail(51).copy()
+    last_50["ret"] = last_50["Close"].pct_change()
+    last_50 = last_50.iloc[1:]
+    up_vol_sum = float(last_50.loc[last_50["ret"] > 0, "Volume"].sum())
+    down_vol_sum = float(last_50.loc[last_50["ret"] < 0, "Volume"].sum())
+    if down_vol_sum > 0:
+        up_down_vol_ratio_50 = round(up_vol_sum / down_vol_sum, 2)
+    else:
+        up_down_vol_ratio_50 = 9.99 if up_vol_sum > 0 else 1.0
+    up_vol_gt_down = up_down_vol_ratio_50 > 1.0
+
+    # 12M return & prior gain
     lookback_12m = min(252, len(df) - 1)
     base_12m_price = float(close.iloc[-lookback_12m - 1])
     if base_12m_price <= 0 or pd.isna(base_12m_price):
@@ -357,6 +468,7 @@ def analyze_stock_technicals(
     else:
         prior_gain_pct = ret_12m_pct
 
+    # R: RS Line 52W New High & Blue Dot (RS Line New High Before Price New High)
     aligned = pd.concat(
         [close.rename("stock"), benchmark_df["Close"].astype(float).rename("bench")],
         axis=1,
@@ -371,6 +483,92 @@ def analyze_stock_technicals(
         )
     else:
         rs_line_new_high = False
+    rs_new_high_before_price = bool(
+        rs_line_new_high and (2.0 <= dist_52w_pct <= 25.0)
+    )
+
+    # R: Frog-in-the-Pan Information Discreteness (Da, Gurun & Warachka 2014) over t-12..t-2
+    fip_id: Optional[float] = None
+    fip_label = "N/A"
+    if len(close) >= 180:
+        fip_start = max(0, len(close) - 252)
+        fip_end = len(close) - 21  # skip most recent month
+        if fip_end - fip_start >= 150:
+            fip_slice = close.iloc[fip_start:fip_end]
+            pret = (float(fip_slice.iloc[-1]) / float(fip_slice.iloc[0])) - 1.0
+            daily_fip_rets = fip_slice.pct_change().dropna()
+            if len(daily_fip_rets) > 0:
+                pct_pos = float((daily_fip_rets > 0).mean())
+                pct_neg = float((daily_fip_rets < 0).mean())
+                sign_pret = 1.0 if pret >= 0 else -1.0
+                fip_id = round(sign_pret * (pct_neg - pct_pos), 3)
+                if fip_id <= -0.05:
+                    fip_label = "Smooth"
+                elif fip_id <= 0.05:
+                    fip_label = "Mixed"
+                else:
+                    fip_label = "Discrete"
+
+    # V: ATR(14), ATR(10), ATR(50) for VCP tightness and Extension Guardrail
+    prev_close = close.shift(1)
+    tr = pd.concat(
+        [
+            (high - low),
+            (high - prev_close).abs(),
+            (low - prev_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    atr_10 = float(tr.rolling(10).mean().iloc[-1])
+    atr_14 = float(tr.rolling(14).mean().iloc[-1])
+    atr_50 = float(tr.rolling(50).mean().iloc[-1])
+    atr_pct = round((atr_14 / latest_close) * 100.0, 2) if (latest_close > 0 and pd.notna(atr_14)) else 0.0
+
+    # VCP Tightness & Volume Dry-Up (VDU) proxy
+    high_10d = float(high.tail(10).max())
+    low_10d = float(low.tail(10).min())
+    range_10d_pct = round(((high_10d - low_10d) / low_10d) * 100.0, 2) if low_10d > 0 else 99.0
+    latest_vol = float(vol.iloc[-1])
+    latest_vol10 = float(vol.tail(10).mean())
+    latest_vol50 = float(vol_50.iloc[-1]) if pd.notna(vol_50.iloc[-1]) else 0.0
+    vdu_ratio = round(latest_vol10 / latest_vol50, 2) if latest_vol50 > 0 else 1.0
+    vcp_tight = bool(
+        uptrend_pass
+        and pd.notna(atr_10)
+        and pd.notna(atr_50)
+        and atr_10 < atr_50
+        and atr_pct <= 4.5
+        and range_10d_pct <= 10.0
+        and vdu_ratio <= 0.80
+    )
+
+    # V: Pocket Pivot (Gil Morales & Chris Kacher exact rule)
+    pocket_pivot = False
+    if len(df) >= 12 and pd.notna(latest_sma10) and latest_sma10 > 0:
+        is_up_day = latest_close > float(close.iloc[-2])
+        if is_up_day and latest_close > latest_sma50 and latest_sma50 > latest_sma200:
+            prior_10 = df.iloc[-12:-1].copy()
+            prior_10["ret"] = prior_10["Close"].pct_change()
+            prior_10 = prior_10.iloc[1:]  # exactly 10 prior trading sessions
+            down_vols = prior_10.loc[prior_10["ret"] < 0, "Volume"]
+            max_down_vol = float(down_vols.max()) if not down_vols.empty else 0.0
+            not_extended_10ma = latest_close <= 1.05 * latest_sma10
+            near_support = (latest_low <= 1.03 * latest_sma10) or (latest_low <= 1.03 * latest_sma50)
+            pocket_pivot = bool(
+                max_down_vol > 0
+                and latest_vol > max_down_vol
+                and not_extended_10ma
+                and near_support
+            )
+
+    # V: Extension Risk Control (ATR multiples from 50-day SMA & 21-day EMA)
+    if pd.notna(atr_14) and atr_14 > 0:
+        ext_from_50ma_atr = round((latest_close - latest_sma50) / atr_14, 2)
+        ext_from_21ema_atr = round((latest_close - latest_ema21) / atr_14, 2)
+    else:
+        ext_from_50ma_atr = 0.0
+        ext_from_21ema_atr = 0.0
+    is_extended = bool(ext_from_50ma_atr > 5.0 or ext_from_21ema_atr > 3.5)
 
     mvp_status, mvp_details = compute_mvp_indicator(df)
 
@@ -381,8 +579,6 @@ def analyze_stock_technicals(
     )
 
     prior_20_high = float(high.iloc[-21:-1].max())
-    latest_vol = float(vol.iloc[-1])
-    latest_vol50 = float(vol_50.iloc[-1]) if pd.notna(vol_50.iloc[-1]) else 0.0
     dollar_vol_50 = (close * vol).rolling(50).mean()
     latest_dollar_vol50 = (
         float(dollar_vol_50.iloc[-1]) if pd.notna(dollar_vol_50.iloc[-1]) else 0.0
@@ -399,19 +595,38 @@ def analyze_stock_technicals(
         "avg_vol_50": round(latest_vol50, 0),
         "avg_dollar_vol_50": round(latest_dollar_vol50, 0),
         "high_52w": round(high_52w, 2),
+        "low_52w": round(low_52w, 2),
         "dist_from_52w_high_pct": round(dist_52w_pct, 2),
+        "above_52w_low_pct": round(above_52w_low_pct, 2),
         "sma_50": round(latest_sma50, 2),
+        "sma_150": round(latest_sma150, 2),
         "sma_200": round(latest_sma200, 2),
+        "above_50ma": c5_above_50,
+        "above_200ma": latest_close > latest_sma200,
+        "is_52w_new_high": dist_52w_pct <= 1.0,
+        "is_52w_new_low": above_52w_low_pct <= 1.0,
         "uptrend_template_pass": uptrend_pass,
         "uptrend_checks": uptrend_checks,
         "return_12m_pct": round(ret_12m_pct, 2),
         "rs_line_new_high": rs_line_new_high,
+        "rs_new_high_before_price": rs_new_high_before_price,
+        "fip_id": fip_id,
+        "fip_label": fip_label,
         "prior_gain_pct": round(prior_gain_pct, 2),
         "mvp_status": mvp_status,
         "mvp_details": mvp_details,
-        "up_vol_gt_down_vol": c4_up_vol_gt_down,
+        "up_vol_gt_down_vol": up_vol_gt_down,
+        "up_down_vol_ratio_50": up_down_vol_ratio_50,
         "inst_accumulation_days_20d": inst_acc_days,
         "breakout_volume_surge": breakout_vol_surge,
+        "atr_pct": atr_pct,
+        "range_10d_pct": range_10d_pct,
+        "vdu_ratio": vdu_ratio,
+        "vcp_tight": vcp_tight,
+        "pocket_pivot": pocket_pivot,
+        "ext_from_50ma_atr": ext_from_50ma_atr,
+        "ext_from_21ema_atr": ext_from_21ema_atr,
+        "is_extended": is_extended,
     }
 
 
@@ -590,14 +805,36 @@ def extract_rs_snapshot_and_trajectory(
 def compute_yoy_growth_series(
     dated_values: List[Tuple[str, float]],
     max_quarters: int = 4,
+    min_positive_base: float = 0.0,
 ) -> Tuple[List[str], List[float]]:
     """
     Given chronological (YYYY-MM-DD, value) quarterly observations (oldest -> newest),
     compute YoY % growth by matching each quarter to the prior year's same quarter
-    (320 to 410 days earlier). Returns (labels, yoy_pct_list) for up to `max_quarters`.
+    (320 to 410 days earlier).
+
+    Base-effect guardrail (`min_positive_base > 0`, e.g. 0.05 for EPS):
+      - Skips pairs where prior-year base is <= 0 or < min_positive_base so near-zero
+        or negative-to-positive turnarounds do not inject distorted +3000% YoY spikes.
+    """
+    labels, yoy_vals, _, _ = compute_yoy_growth_series_guarded(
+        dated_values,
+        max_quarters=max_quarters,
+        min_positive_base=min_positive_base,
+    )
+    return labels, yoy_vals
+
+
+def compute_yoy_growth_series_guarded(
+    dated_values: List[Tuple[str, float]],
+    max_quarters: int = 4,
+    min_positive_base: float = 0.0,
+) -> Tuple[List[str], List[float], bool, bool]:
+    """
+    Base-effect guarded YoY growth computation.
+    Returns (labels, yoy_pct_list, latest_is_turnaround, low_base_skipped).
     """
     if len(dated_values) < 5:
-        return [], []
+        return [], [], False, False
 
     parsed: List[Tuple[datetime, str, float]] = []
     for d_str, val in dated_values:
@@ -610,6 +847,8 @@ def compute_yoy_growth_series(
     parsed.sort(key=lambda x: x[0])
     labels: List[str] = []
     yoy_vals: List[float] = []
+    latest_turnaround = False
+    low_base_skipped = False
 
     for i, (dt_curr, lbl_curr, val_curr) in enumerate(parsed):
         best_prev: Optional[float] = None
@@ -619,12 +858,31 @@ def compute_yoy_growth_series(
             if 320 <= days_diff <= 410 and abs(days_diff - 365) < best_diff:
                 best_diff = abs(days_diff - 365)
                 best_prev = parsed[j][2]
-        if best_prev is not None and abs(best_prev) > 1e-9:
-            yoy = ((val_curr - best_prev) / abs(best_prev)) * 100.0
-            labels.append(lbl_curr)
-            yoy_vals.append(round(yoy, 1))
+        if best_prev is None:
+            continue
 
-    return labels[-max_quarters:], yoy_vals[-max_quarters:]
+        is_latest_obs = i == len(parsed) - 1
+        if min_positive_base > 0.0:
+            if best_prev <= 0.0:
+                if val_curr > 0.0 and is_latest_obs:
+                    latest_turnaround = True
+                low_base_skipped = True
+                continue
+            if best_prev < min_positive_base:
+                low_base_skipped = True
+                continue
+            yoy = ((val_curr - best_prev) / best_prev) * 100.0
+            # Cap extreme residual percentage outliers from small positive bases
+            yoy = max(-200.0, min(500.0, yoy))
+        else:
+            if abs(best_prev) <= 1e-9:
+                continue
+            yoy = ((val_curr - best_prev) / abs(best_prev)) * 100.0
+
+        labels.append(lbl_curr)
+        yoy_vals.append(round(yoy, 1))
+
+    return labels[-max_quarters:], yoy_vals[-max_quarters:], latest_turnaround, low_base_skipped
 
 
 def _extract_row_series(df: pd.DataFrame, candidate_names: List[str]) -> List[Tuple[str, float]]:
@@ -648,10 +906,42 @@ def _extract_row_series(df: pd.DataFrame, candidate_names: List[str]) -> List[Tu
     return []
 
 
+def _extract_latest_surprise_and_beats(eh: Any) -> Tuple[int, Optional[float]]:
+    """Extract beat count (last 4 quarters) and latest EPS surprise % from earnings_history DataFrame."""
+    if not isinstance(eh, pd.DataFrame) or eh.empty:
+        return 0, None
+    if not {"epsActual", "epsEstimate"}.issubset(eh.columns):
+        return 0, None
+
+    recent_eh = eh.dropna(subset=["epsActual", "epsEstimate"]).tail(4)
+    if recent_eh.empty:
+        return 0, None
+
+    beats = int((recent_eh["epsActual"] > recent_eh["epsEstimate"]).sum())
+    latest_surprise: Optional[float] = None
+    last_row = recent_eh.iloc[-1]
+    if "surprisePercent" in recent_eh.columns and pd.notna(last_row.get("surprisePercent")):
+        try:
+            sp = float(last_row["surprisePercent"])
+            # Yahoo returns fractional (e.g. 0.142 for +14.2%)
+            latest_surprise = round(sp * 100.0 if abs(sp) <= 5.0 else sp, 1)
+        except (ValueError, TypeError):
+            pass
+    if latest_surprise is None:
+        try:
+            act = float(last_row["epsActual"])
+            est = float(last_row["epsEstimate"])
+            if abs(est) >= 0.05:
+                latest_surprise = round(((act - est) / abs(est)) * 100.0, 1)
+        except (ValueError, TypeError):
+            pass
+    return beats, latest_surprise
+
+
 def fetch_fundamentals_yfinance(ticker: str) -> StockFundamentals:
     """
-    Pull sector, multi-quarter income statement metrics (EPS, Revenue, Net Margin),
-    and recent earnings surprises from Yahoo Finance (no API key required).
+    Pull sector, granular industry, multi-quarter income statement metrics (with EPS base-effect
+    guardrail), recent earnings surprise %, and upcoming earnings date risk from Yahoo Finance.
     """
     import yfinance as yf  # type: ignore
 
@@ -661,8 +951,34 @@ def fetch_fundamentals_yfinance(ticker: str) -> StockFundamentals:
     except Exception:
         info = {}
     sector = info.get("sector") or "Unknown"
+    industry = info.get("industry") or "Unknown"
 
-    fund = StockFundamentals(ticker=ticker, sector=sector, provider_used="yfinance")
+    days_to_earnings: Optional[int] = None
+    earnings_soon = False
+    for ts_key in ("earningsTimestampStart", "earningsTimestamp"):
+        raw_ts = info.get(ts_key)
+        if raw_ts is not None:
+            try:
+                ts_val = float(raw_ts)
+                if ts_val > 1e12:
+                    ts_val /= 1000.0
+                earn_dt = datetime.fromtimestamp(ts_val)
+                delta_days = (earn_dt.date() - datetime.now().date()).days
+                if 0 <= delta_days <= 90:
+                    days_to_earnings = delta_days
+                    earnings_soon = delta_days <= 7
+                    break
+            except (ValueError, TypeError, OSError):
+                continue
+
+    fund = StockFundamentals(
+        ticker=ticker,
+        sector=sector,
+        industry=industry,
+        days_to_earnings=days_to_earnings,
+        earnings_soon=earnings_soon,
+        provider_used="yfinance",
+    )
 
     q_inc = None
     try:
@@ -685,17 +1001,22 @@ def fetch_fundamentals_yfinance(ticker: str) -> StockFundamentals:
                 margins.append(round((ni_val / rev_val) * 100.0, 1))
         fund.margin_quarters = margins[-4:]
 
-        _, eps_yoy = compute_yoy_growth_series(eps_series, max_quarters=4)
-        lbls, rev_yoy = compute_yoy_growth_series(rev_series, max_quarters=4)
+        _, eps_yoy, eps_turn, eps_low_base = compute_yoy_growth_series_guarded(
+            eps_series, max_quarters=4, min_positive_base=0.05
+        )
+        lbls, rev_yoy = compute_yoy_growth_series(rev_series, max_quarters=4, min_positive_base=0.0)
         fund.eps_yoy_quarters = eps_yoy
         fund.sales_yoy_quarters = rev_yoy
         fund.quarter_labels = lbls
+        fund.eps_turnaround = eps_turn
+        fund.eps_low_base_skipped = eps_low_base
 
-    if not fund.eps_yoy_quarters:
+    if not fund.eps_yoy_quarters and not fund.eps_turnaround:
         eps_g = info.get("earningsQuarterlyGrowth")
         if eps_g is not None:
             try:
-                fund.eps_yoy_quarters = [round(float(eps_g) * 100.0, 1)]
+                val = round(float(eps_g) * 100.0, 1)
+                fund.eps_yoy_quarters = [max(-200.0, min(500.0, val))]
             except (ValueError, TypeError):
                 pass
     if not fund.sales_yoy_quarters:
@@ -708,12 +1029,9 @@ def fetch_fundamentals_yfinance(ticker: str) -> StockFundamentals:
 
     try:
         eh = getattr(tk, "earnings_history", None)
-        if isinstance(eh, pd.DataFrame) and not eh.empty:
-            if {"epsActual", "epsEstimate"}.issubset(eh.columns):
-                recent_eh = eh.dropna(subset=["epsActual", "epsEstimate"]).tail(4)
-                fund.recent_eps_beats = int(
-                    (recent_eh["epsActual"] > recent_eh["epsEstimate"]).sum()
-                )
+        beats, latest_surprise = _extract_latest_surprise_and_beats(eh)
+        fund.recent_eps_beats = beats
+        fund.latest_eps_surprise_pct = latest_surprise
     except Exception:
         pass
 
@@ -722,8 +1040,8 @@ def fetch_fundamentals_yfinance(ticker: str) -> StockFundamentals:
 
 def fetch_fundamentals_yahooquery(ticker: str) -> Optional[StockFundamentals]:
     """
-    Pull sector, multi-quarter income statements & earnings history using `yahooquery`
-    (no API key required; serves as both deep quarterly source and sector/beats fallback).
+    Pull sector, granular industry, multi-quarter income statements (base-effect guarded),
+    and earnings surprise history using `yahooquery` (no API key required).
     """
     try:
         from yahooquery import Ticker as YQTicker  # type: ignore
@@ -733,22 +1051,24 @@ def fetch_fundamentals_yahooquery(ticker: str) -> Optional[StockFundamentals]:
     try:
         yq = YQTicker(ticker)
         sector = "Unknown"
+        industry = "Unknown"
         try:
             prof = yq.asset_profile
             if isinstance(prof, dict):
                 entry = prof.get(ticker) or prof.get(ticker.upper()) or {}
-                if isinstance(entry, dict) and entry.get("sector"):
-                    sector = str(entry["sector"])
+                if isinstance(entry, dict):
+                    if entry.get("sector"):
+                        sector = str(entry["sector"])
+                    if entry.get("industry"):
+                        industry = str(entry["industry"])
         except Exception:
             pass
 
         beats = 0
+        latest_surprise: Optional[float] = None
         try:
             eh = yq.earning_history
-            if isinstance(eh, pd.DataFrame) and not eh.empty:
-                if {"epsActual", "epsEstimate"}.issubset(eh.columns):
-                    recent_eh = eh.dropna(subset=["epsActual", "epsEstimate"]).tail(4)
-                    beats = int((recent_eh["epsActual"] > recent_eh["epsEstimate"]).sum())
+            beats, latest_surprise = _extract_latest_surprise_and_beats(eh)
         except Exception:
             pass
 
@@ -756,6 +1076,8 @@ def fetch_fundamentals_yahooquery(ticker: str) -> Optional[StockFundamentals]:
         rev_yoy: List[float] = []
         margins: List[float] = []
         lbls: List[str] = []
+        eps_turn = False
+        eps_low_base = False
 
         inc_df = yq.income_statement(frequency="q")
         if isinstance(inc_df, pd.DataFrame) and not inc_df.empty:
@@ -779,18 +1101,24 @@ def fetch_fundamentals_yahooquery(ticker: str) -> Optional[StockFundamentals]:
                     if pd.notna(rev) and pd.notna(ni) and float(rev) > 0:
                         margins.append(round((float(ni) / float(rev)) * 100.0, 1))
 
-                _, eps_yoy = compute_yoy_growth_series(eps_series, max_quarters=4)
-                lbls, rev_yoy = compute_yoy_growth_series(rev_series, max_quarters=4)
+                _, eps_yoy, eps_turn, eps_low_base = compute_yoy_growth_series_guarded(
+                    eps_series, max_quarters=4, min_positive_base=0.05
+                )
+                lbls, rev_yoy = compute_yoy_growth_series(rev_series, max_quarters=4, min_positive_base=0.0)
 
-        if sector != "Unknown" or eps_yoy or rev_yoy or margins or beats > 0:
+        if sector != "Unknown" or industry != "Unknown" or eps_yoy or rev_yoy or margins or beats > 0 or eps_turn:
             return StockFundamentals(
                 ticker=ticker,
                 sector=sector,
+                industry=industry,
                 eps_yoy_quarters=eps_yoy,
                 sales_yoy_quarters=rev_yoy,
                 margin_quarters=margins[-4:],
                 quarter_labels=lbls,
                 recent_eps_beats=beats,
+                latest_eps_surprise_pct=latest_surprise,
+                eps_turnaround=eps_turn,
+                eps_low_base_skipped=eps_low_base,
                 provider_used="yahooquery",
             )
     except Exception as exc:
@@ -926,17 +1254,31 @@ def merge_fundamentals(
     base: StockFundamentals,
     richer: Optional[StockFundamentals],
 ) -> StockFundamentals:
-    """Merge multi-quarter history from `richer` while preserving sector/beats from `base`."""
+    """Merge multi-quarter history from `richer` while preserving sector/industry/beats/earnings date."""
     if richer is None:
         return base
     return StockFundamentals(
         ticker=base.ticker,
         sector=richer.sector if richer.sector != "Unknown" else base.sector,
+        industry=richer.industry if richer.industry != "Unknown" else base.industry,
         eps_yoy_quarters=richer.eps_yoy_quarters or base.eps_yoy_quarters,
         sales_yoy_quarters=richer.sales_yoy_quarters or base.sales_yoy_quarters,
         margin_quarters=richer.margin_quarters or base.margin_quarters,
         quarter_labels=richer.quarter_labels or base.quarter_labels,
         recent_eps_beats=richer.recent_eps_beats or base.recent_eps_beats,
+        latest_eps_surprise_pct=(
+            richer.latest_eps_surprise_pct
+            if richer.latest_eps_surprise_pct is not None
+            else base.latest_eps_surprise_pct
+        ),
+        eps_turnaround=richer.eps_turnaround or base.eps_turnaround,
+        eps_low_base_skipped=richer.eps_low_base_skipped or base.eps_low_base_skipped,
+        days_to_earnings=(
+            base.days_to_earnings
+            if base.days_to_earnings is not None
+            else richer.days_to_earnings
+        ),
+        earnings_soon=base.earnings_soon or richer.earnings_soon,
         provider_used=(
             f"{richer.provider_used}+{base.provider_used}"
             if richer.provider_used != base.provider_used
@@ -945,8 +1287,230 @@ def merge_fundamentals(
     )
 
 
+def _compute_preliminary_tech_score(tech_row: Dict, rs_rating: int) -> float:
+    """
+    Compute the upgraded technical subtotal (D + R + V) with actionable timing & extension risk control:
+      - D: Full 7-check Stage 2 price/MA template (+25 if PASS, else 3 * checks passed)
+      - R: Rank-of-Ranks RS_12M (up to +25), Proximity to 52W High (up to +12),
+           Blue Dot RSNHBP (+5) / RS Line New High (+3), Smooth FIP momentum (+3 when RS>=80)
+      - V: MVP Ants (+8 Green / +5 Yellow-Blue), VCP Tight (+4), Pocket Pivot (+4),
+           50d Up/Down Vol Ratio >= 1.2 (+2), ATR Extension Guardrail (-8 if >5x ATR from 50MA or >3.5x from 21EMA)
+    """
+    score = 0.0
+    score += 25.0 if tech_row["uptrend_template_pass"] else sum(tech_row["uptrend_checks"].values()) * 3.0
+    score += (rs_rating / 99.0) * 25.0
+    score += max(0.0, 12.0 - tech_row["dist_from_52w_high_pct"] * 0.6)
+
+    if tech_row.get("rs_new_high_before_price"):
+        score += 5.0
+    elif tech_row.get("rs_line_new_high"):
+        score += 3.0
+
+    fip_id = tech_row.get("fip_id")
+    if rs_rating >= 80 and fip_id is not None and fip_id <= -0.05:
+        score += 3.0
+
+    mvp = tech_row.get("mvp_status", "None")
+    if mvp.startswith("Green"):
+        score += 8.0
+    elif mvp.startswith(("Yellow", "Blue")):
+        score += 5.0
+
+    if tech_row.get("vcp_tight"):
+        score += 4.0
+    if tech_row.get("pocket_pivot"):
+        score += 4.0
+    if tech_row.get("up_down_vol_ratio_50", 1.0) >= 1.2:
+        score += 2.0
+
+    if tech_row.get("is_extended"):
+        score -= 8.0
+
+    return round(max(0.0, score), 2)
+
+
+def _build_screen_result(
+    tech_row: Dict[str, Any],
+    fund: StockFundamentals,
+    rs_info: Dict[str, Any],
+) -> StockScreenResult:
+    """Assemble final 5-pillar StockScreenResult with base-effect-protected E scoring."""
+    t = tech_row["ticker"]
+    rs_rating = rs_info["rs_rating"]
+    rs_pass = rs_info["rs_pass"]
+
+    latest_eps = fund.eps_yoy_quarters[-1] if fund.eps_yoy_quarters else None
+    latest_sales = fund.sales_yoy_quarters[-1] if fund.sales_yoy_quarters else None
+    # Require top-line revenue confirmation (>= 15%) alongside EPS >= 50% to guard against base-effect/buyback spikes
+    sales_confirmed = (latest_sales is None) or (latest_sales >= 15.0)
+    eps_50_plus = (latest_eps is not None) and (latest_eps >= 50.0) and sales_confirmed
+    code_33 = check_code_33(fund)
+
+    score = tech_row.get("tech_score")
+    if score is None:
+        score = _compute_preliminary_tech_score(tech_row, rs_rating)
+
+    if eps_50_plus:
+        score += 8.0
+    elif fund.eps_turnaround and latest_sales is not None and latest_sales >= 20.0:
+        score += 4.0
+
+    if code_33:
+        score += 8.0
+
+    if fund.latest_eps_surprise_pct is not None and fund.latest_eps_surprise_pct >= 10.0:
+        score += 3.0
+
+    score = round(max(0.0, min(100.0, score)), 1)
+
+    return StockScreenResult(
+        ticker=t,
+        sector=fund.sector,
+        industry=fund.industry,
+        close=tech_row["close"],
+        high_52w=tech_row["high_52w"],
+        low_52w=tech_row.get("low_52w", 0.0),
+        dist_from_52w_high_pct=tech_row["dist_from_52w_high_pct"],
+        above_52w_low_pct=tech_row.get("above_52w_low_pct", 0.0),
+        sma_50=tech_row["sma_50"],
+        sma_150=tech_row.get("sma_150", 0.0),
+        sma_200=tech_row["sma_200"],
+        uptrend_template_pass=tech_row["uptrend_template_pass"],
+        uptrend_checks=tech_row["uptrend_checks"],
+        return_12m_pct=tech_row["return_12m_pct"],
+        rs_rating=rs_rating,
+        rs_pass=rs_pass,
+        rs_line_new_high=tech_row["rs_line_new_high"],
+        rs_new_high_before_price=tech_row.get("rs_new_high_before_price", False),
+        fip_id=tech_row.get("fip_id"),
+        fip_label=tech_row.get("fip_label", "N/A"),
+        prior_gain_pct=tech_row["prior_gain_pct"],
+        mvp_status=tech_row["mvp_status"],
+        mvp_details=tech_row["mvp_details"],
+        up_vol_gt_down_vol=tech_row["up_vol_gt_down_vol"],
+        up_down_vol_ratio_50=tech_row.get("up_down_vol_ratio_50", 1.0),
+        inst_accumulation_days_20d=tech_row["inst_accumulation_days_20d"],
+        breakout_volume_surge=tech_row["breakout_volume_surge"],
+        atr_pct=tech_row.get("atr_pct", 0.0),
+        range_10d_pct=tech_row.get("range_10d_pct", 0.0),
+        vdu_ratio=tech_row.get("vdu_ratio", 1.0),
+        vcp_tight=tech_row.get("vcp_tight", False),
+        pocket_pivot=tech_row.get("pocket_pivot", False),
+        ext_from_50ma_atr=tech_row.get("ext_from_50ma_atr", 0.0),
+        ext_from_21ema_atr=tech_row.get("ext_from_21ema_atr", 0.0),
+        is_extended=tech_row.get("is_extended", False),
+        latest_eps_yoy_pct=latest_eps,
+        latest_sales_yoy_pct=latest_sales,
+        eps_yoy_history=fund.eps_yoy_quarters,
+        sales_yoy_history=fund.sales_yoy_quarters,
+        margin_history=fund.margin_quarters,
+        eps_50_plus=eps_50_plus,
+        code_33=code_33,
+        recent_eps_beats=fund.recent_eps_beats,
+        latest_eps_surprise_pct=fund.latest_eps_surprise_pct,
+        eps_turnaround=fund.eps_turnaround,
+        days_to_earnings=fund.days_to_earnings,
+        earnings_soon=fund.earnings_soon,
+        fundamentals_provider=fund.provider_used,
+        drive_score=score,
+        peer_pool=tech_row.get("peer_pool", "INSTITUTIONAL_STOCK"),
+        avg_dollar_vol_50=tech_row.get("avg_dollar_vol_50", 0.0),
+        rs_6m=rs_info.get("rs_6m"),
+        rs_3m=rs_info.get("rs_3m"),
+        rs_1w_ago=rs_info.get("rs_1w_ago"),
+        rs_2w_ago=rs_info.get("rs_2w_ago"),
+        rs_1m_ago=rs_info.get("rs_1m_ago"),
+        rs_3m_ago=rs_info.get("rs_3m_ago"),
+        rs_delta_1w=rs_info.get("rs_delta_1w"),
+        rs_delta_1m=rs_info.get("rs_delta_1m"),
+        rs_trend=rs_info.get("rs_trend", "Neutral"),
+        rs_trajectory=rs_info.get("rs_trajectory", ""),
+    )
+
+
+def _rank_sectors_and_industries(
+    results: List[StockScreenResult],
+) -> List[Dict[str, Any]]:
+    """
+    Pillar I: Rank both broad Sectors and granular Industry Groups (~140+ sub-industries).
+    Returns a sorted leaderboard of leading granular Industry Groups by cluster breadth & RS.
+    """
+    # 1. Broad Sector leadership
+    sectors: Dict[str, List[StockScreenResult]] = {}
+    for res in results:
+        sectors.setdefault(res.sector, []).append(res)
+
+    for _sec, group in sectors.items():
+        group.sort(
+            key=lambda x: (
+                x.rs_rating,
+                -x.dist_from_52w_high_pct,
+                x.prior_gain_pct,
+                x.latest_eps_yoy_pct if x.latest_eps_yoy_pct is not None else -999.0,
+            ),
+            reverse=True,
+        )
+        for idx, item in enumerate(group, start=1):
+            item.sector_rank = idx
+            item.is_sector_leader = idx == 1 and item.uptrend_template_pass and item.rs_pass
+
+    # 2. Granular Industry Group strength ranking
+    industries: Dict[str, List[StockScreenResult]] = {}
+    for res in results:
+        key = res.industry if res.industry != "Unknown" else res.sector
+        industries.setdefault(key, []).append(res)
+
+    industry_summary: List[Dict[str, Any]] = []
+    for ind_name, group in industries.items():
+        group.sort(
+            key=lambda x: (
+                x.rs_rating,
+                -x.dist_from_52w_high_pct,
+                x.drive_score,
+            ),
+            reverse=True,
+        )
+        avg_rs = round(float(np.mean([g.rs_rating for g in group])), 1)
+        avg_score = round(float(np.mean([g.drive_score for g in group])), 1)
+        # Strength blends group average RS with breadth clustering (log-damped count bonus)
+        group_strength = round(avg_rs + min(8.0, 2.5 * np.log1p(len(group))), 2)
+        industry_summary.append({
+            "industry": ind_name,
+            "sector": group[0].sector,
+            "count": len(group),
+            "avg_rs": avg_rs,
+            "avg_score": avg_score,
+            "leader": group[0].ticker,
+            "group_strength": group_strength,
+            "members": group,
+        })
+
+    # Rank non-Unknown industries first
+    industry_summary.sort(
+        key=lambda d: (0 if d["industry"] == "Unknown" else 1, d["count"] >= 2, d["group_strength"], d["avg_rs"]),
+        reverse=True,
+    )
+    for g_rank, info in enumerate(industry_summary, start=1):
+        info["industry_group_rank"] = g_rank
+        for s_rank, item in enumerate(info["members"], start=1):
+            item.industry_group_rank = g_rank
+            item.industry_stock_rank = s_rank
+            item.is_industry_leader = (
+                s_rank == 1
+                and item.uptrend_template_pass
+                and item.rs_pass
+                and info["industry"] != "Unknown"
+            )
+
+    return [
+        {k: v for k, v in d.items() if k != "members"}
+        for d in industry_summary
+        if d["industry"] != "Unknown"
+    ]
+
+
 # ---------------------------------------------------------------------------
-# Full DRIVE Screening & Sector Leader Ranking
+# Full DRIVE Screening & Sector/Industry Leader Ranking
 # ---------------------------------------------------------------------------
 
 def run_drive_screener(
@@ -976,83 +1540,12 @@ def run_drive_screener(
     for r in tech_rows:
         t = r["ticker"]
         rs_info = extract_rs_snapshot_and_trajectory(t, rs_panels)
-        rs_rating = rs_info["rs_rating"]
-        rs_pass = rs_info["rs_pass"]
+        r.update(rs_info)
+        r["tech_score"] = _compute_preliminary_tech_score(r, rs_info["rs_rating"])
         fund = fundamentals.get(t, StockFundamentals(ticker=t))
+        results.append(_build_screen_result(r, fund, rs_info))
 
-        latest_eps = fund.eps_yoy_quarters[-1] if fund.eps_yoy_quarters else None
-        latest_sales = fund.sales_yoy_quarters[-1] if fund.sales_yoy_quarters else None
-        eps_50_plus = latest_eps is not None and latest_eps >= 50.0
-        code_33 = check_code_33(fund)
-
-        score = _compute_preliminary_tech_score(r, rs_rating)
-        score += 10.0 if eps_50_plus else 0.0
-        score += 10.0 if code_33 else 0.0
-
-        results.append(
-            StockScreenResult(
-                ticker=t,
-                sector=fund.sector,
-                close=r["close"],
-                high_52w=r["high_52w"],
-                dist_from_52w_high_pct=r["dist_from_52w_high_pct"],
-                sma_50=r["sma_50"],
-                sma_200=r["sma_200"],
-                uptrend_template_pass=r["uptrend_template_pass"],
-                uptrend_checks=r["uptrend_checks"],
-                return_12m_pct=r["return_12m_pct"],
-                rs_rating=rs_rating,
-                rs_pass=rs_pass,
-                rs_line_new_high=r["rs_line_new_high"],
-                prior_gain_pct=r["prior_gain_pct"],
-                mvp_status=r["mvp_status"],
-                mvp_details=r["mvp_details"],
-                up_vol_gt_down_vol=r["up_vol_gt_down_vol"],
-                inst_accumulation_days_20d=r["inst_accumulation_days_20d"],
-                breakout_volume_surge=r["breakout_volume_surge"],
-                latest_eps_yoy_pct=latest_eps,
-                latest_sales_yoy_pct=latest_sales,
-                eps_yoy_history=fund.eps_yoy_quarters,
-                sales_yoy_history=fund.sales_yoy_quarters,
-                margin_history=fund.margin_quarters,
-                eps_50_plus=eps_50_plus,
-                code_33=code_33,
-                recent_eps_beats=fund.recent_eps_beats,
-                fundamentals_provider=fund.provider_used,
-                drive_score=round(score, 1),
-                peer_pool="INSTITUTIONAL_STOCK",
-                avg_dollar_vol_50=r["avg_dollar_vol_50"],
-                rs_6m=rs_info["rs_6m"],
-                rs_3m=rs_info["rs_3m"],
-                rs_1w_ago=rs_info["rs_1w_ago"],
-                rs_2w_ago=rs_info["rs_2w_ago"],
-                rs_1m_ago=rs_info["rs_1m_ago"],
-                rs_3m_ago=rs_info["rs_3m_ago"],
-                rs_delta_1w=rs_info["rs_delta_1w"],
-                rs_delta_1m=rs_info["rs_delta_1m"],
-                rs_trend=rs_info["rs_trend"],
-                rs_trajectory=rs_info["rs_trajectory"],
-            )
-        )
-
-    sectors: Dict[str, List[StockScreenResult]] = {}
-    for res in results:
-        sectors.setdefault(res.sector, []).append(res)
-
-    for _sec, group in sectors.items():
-        group.sort(
-            key=lambda x: (
-                x.rs_rating,
-                -x.dist_from_52w_high_pct,
-                x.prior_gain_pct,
-                x.latest_eps_yoy_pct if x.latest_eps_yoy_pct is not None else -999.0,
-            ),
-            reverse=True,
-        )
-        for idx, item in enumerate(group, start=1):
-            item.sector_rank = idx
-            item.is_sector_leader = idx == 1 and item.uptrend_template_pass and item.rs_pass
-
+    _rank_sectors_and_industries(results)
     results.sort(key=lambda x: x.drive_score, reverse=True)
     return market, results
 
@@ -1328,7 +1821,8 @@ def _extract_ticker_df(batch_df: pd.DataFrame, ticker: str, batch_size: int) -> 
 
     if sub.empty or not {"Close", "High", "Volume"}.issubset(sub.columns):
         return None
-    sub = sub.dropna(subset=["Close", "High", "Volume"])
+    req_subset = ["Close", "High", "Low", "Volume"] if "Low" in sub.columns else ["Close", "High", "Volume"]
+    sub = sub.dropna(subset=req_subset)
     return sub if not sub.empty else None
 
 
@@ -1422,7 +1916,12 @@ def _fetch_fundamentals_for_ticker(
         return merge_fundamentals(base_fund, fetch_fundamentals_finnhub(ticker, finnhub_api_key))
 
     chosen = base_fund
-    if len(chosen.eps_yoy_quarters) < 3 or chosen.sector == "Unknown" or chosen.recent_eps_beats == 0:
+    if (
+        len(chosen.eps_yoy_quarters) < 3
+        or chosen.sector == "Unknown"
+        or chosen.industry == "Unknown"
+        or chosen.recent_eps_beats == 0
+    ):
         chosen = merge_fundamentals(chosen, fetch_fundamentals_yahooquery(ticker))
     if len(chosen.eps_yoy_quarters) < 3 and av_api_key:
         chosen = merge_fundamentals(chosen, fetch_fundamentals_alpha_vantage(ticker, av_api_key))
@@ -1431,17 +1930,65 @@ def _fetch_fundamentals_for_ticker(
     return chosen
 
 
-def _compute_preliminary_tech_score(tech_row: Dict, rs_rating: int) -> float:
-    """Compute the 80-point technical subtotal (D + R + Dist52wH + MVP + RS New High)."""
-    score = 0.0
-    score += 25.0 if tech_row["uptrend_template_pass"] else sum(tech_row["uptrend_checks"].values()) * 4.0
-    score += (rs_rating / 99.0) * 25.0
-    score += max(0.0, 15.0 - tech_row["dist_from_52w_high_pct"])
-    score += 10.0 if tech_row["mvp_status"].startswith("Green") else (
-        6.0 if tech_row["mvp_status"].startswith(("Yellow", "Blue")) else 0.0
-    )
-    score += 5.0 if tech_row["rs_line_new_high"] else 0.0
-    return round(score, 2)
+def _compute_internal_breadth(stock_pool_rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Compute zero-cost full-market internal breadth indicators from the institutional stock pool."""
+    n = len(stock_pool_rows)
+    if n == 0:
+        return {}
+    above_50 = sum(1 for r in stock_pool_rows if r.get("above_50ma"))
+    above_200 = sum(1 for r in stock_pool_rows if r.get("above_200ma"))
+    stage2 = sum(1 for r in stock_pool_rows if r.get("uptrend_template_pass"))
+    nh = sum(1 for r in stock_pool_rows if r.get("is_52w_new_high"))
+    nl = sum(1 for r in stock_pool_rows if r.get("is_52w_new_low"))
+
+    pct_50 = round((above_50 / n) * 100.0, 1)
+    pct_200 = round((above_200 / n) * 100.0, 1)
+    pct_stage2 = round((stage2 / n) * 100.0, 1)
+    hl_pct = round((nh / (nh + nl)) * 100.0, 1) if (nh + nl) > 0 else 50.0
+
+    if pct_50 >= 52.5:
+        tone = "Bullish (>=52.5%)"
+    elif pct_50 <= 47.5:
+        tone = "Bearish (<=47.5%)"
+    else:
+        tone = "Neutral (47.5-52.5%)"
+
+    return {
+        "pct_above_50ma": pct_50,
+        "pct_above_200ma": pct_200,
+        "pct_stage2_pass": pct_stage2,
+        "breadth_tone": tone,
+        "new_highs_52w": nh,
+        "new_lows_52w": nl,
+        "net_new_highs": nh - nl,
+        "high_low_pct": hl_pct,
+    }
+
+
+def _compute_risk_on_ratio(stock_data: Dict[str, pd.DataFrame]) -> Optional[Dict[str, Any]]:
+    """Compute XLY / XLP risk-on confirmation directly from already-downloaded ETFs (zero extra API calls)."""
+    xly_df = stock_data.get("XLY")
+    xlp_df = stock_data.get("XLP")
+    if xly_df is None or xlp_df is None or xly_df.empty or xlp_df.empty:
+        return None
+    aligned = pd.concat(
+        [xly_df["Close"].astype(float).rename("xly"), xlp_df["Close"].astype(float).rename("xlp")],
+        axis=1,
+        join="inner",
+    ).dropna()
+    aligned = aligned[aligned["xlp"] > 0]
+    if len(aligned) < 55:
+        return None
+    ratio = aligned["xly"] / aligned["xlp"]
+    sma50 = ratio.rolling(50).mean()
+    latest = float(ratio.iloc[-1])
+    latest_ma = float(sma50.iloc[-1])
+    rising = latest_ma > float(sma50.iloc[-10])
+    return {
+        "ratio": round(latest, 3),
+        "sma50": round(latest_ma, 3),
+        "regime": "Risk-On" if (latest > latest_ma and rising) else ("Defensive" if latest < latest_ma else "Neutral"),
+    }
 
 
 def run_two_stage_live_screener(
@@ -1468,18 +2015,16 @@ def run_two_stage_live_screener(
     Dict[str, Any],
 ]:
     """
-    Two-stage full-market DRIVE screening pipeline with 4-pillar Rank-of-Ranks RS Rating:
+    Two-stage full-market DRIVE screening pipeline with 5-pillar refinements & Rank-of-Ranks RS:
       Stage 1:
         - Batch-download 18 months of OHLCV across all US stocks & ETFs/ETNs.
-        - Pillar 1: Partition into 3 mutually exclusive pools:
-            1) INSTITUTIONAL_STOCK (common stocks meeting price & 50d avg dollar volume)
-            2) ETF_ETN (ETFs/ETNs meeting price & 50d avg dollar volume)
-            3) EXCLUDED (SPACs + low-price + low-dollar-volume micro-caps -> unrated)
-        - Pillars 2, 3, 4: Compute independent vectorized Rank-of-Ranks rolling RS panels
-          (12M, 6M, 3M) within each eligible peer pool and extract dynamic trajectories.
+        - Partition into 3 independent pools (INSTITUTIONAL_STOCK, ETF_ETN, EXCLUDED).
+        - Compute independent vectorized Rank-of-Ranks rolling RS panels (12M, 6M, 3M),
+          Minervini 8-pt Stage 2 template, VCP/Pocket Pivot/ATR extension signals, Blue Dot,
+          FIP smoothness, full-market internal breadth, and QQQ / XLY-XLP confirmation.
       Stage 2:
-        - Concurrently enrich top INSTITUTIONAL_STOCK D+R finalists with multi-quarter
-          fundamentals & sector leadership (I & E).
+        - Concurrently enrich top INSTITUTIONAL_STOCK D+R finalists with granular industry,
+          base-effect-guarded quarterly EPS/Sales growth, surprise %, and earnings date risk.
     """
     t0 = time.time()
     bench_df, stock_data = download_price_history_batch(
@@ -1489,6 +2034,15 @@ def run_two_stage_live_screener(
         period="18mo",
     )
     market = evaluate_market_timing(bench_df, benchmark=benchmark)
+
+    # Zero-cost dual-index (QQQ) and risk-on (XLY/XLP) checks from already-downloaded ETFs
+    qqq_timing: Optional[MarketTimingResult] = None
+    if benchmark.upper() != "QQQ" and "QQQ" in stock_data and len(stock_data["QQQ"]) >= 60:
+        try:
+            qqq_timing = evaluate_market_timing(stock_data["QQQ"], benchmark="QQQ")
+        except Exception:
+            qqq_timing = None
+    risk_on_info = _compute_risk_on_ratio(stock_data)
 
     stock_pool_rows: List[Dict[str, Any]] = []
     etf_pool_rows: List[Dict[str, Any]] = []
@@ -1549,7 +2103,11 @@ def run_two_stage_live_screener(
     uptrend_pass_count = sum(1 for r in stock_pool_rows if r["uptrend_template_pass"])
     uptrend_rs80_count = sum(1 for r in stock_pool_rows if r["uptrend_template_pass"] and r["rs_pass"])
     stepdown_count = sum(1 for r in stock_pool_rows if r.get("rs_trend") == "Step-Down Warning")
+    vcp_count = sum(1 for r in stock_pool_rows if r.get("vcp_tight"))
+    pp_count = sum(1 for r in stock_pool_rows if r.get("pocket_pivot"))
+    bluedot_count = sum(1 for r in stock_pool_rows if r.get("rs_new_high_before_price"))
     etf_uptrend_rs80_count = sum(1 for r in etf_pool_rows if r["uptrend_template_pass"] and r["rs_pass"])
+    breadth = _compute_internal_breadth(stock_pool_rows)
 
     stats: Dict[str, Any] = {
         "universe_label": universe_label,
@@ -1566,7 +2124,14 @@ def run_two_stage_live_screener(
         "uptrend_pass_count": uptrend_pass_count,
         "uptrend_and_rs80_count": uptrend_rs80_count,
         "stepdown_warning_count": stepdown_count,
+        "vcp_tight_count": vcp_count,
+        "pocket_pivot_count": pp_count,
+        "blue_dot_count": bluedot_count,
         "etf_uptrend_and_rs80_count": etf_uptrend_rs80_count,
+        "breadth": breadth,
+        "qqq_timing": qqq_timing,
+        "risk_on_info": risk_on_info,
+        "top_industries": [],
         "fundamentals_count": 0,
         "elapsed_seconds": 0.0,
     }
@@ -1584,9 +2149,10 @@ def run_two_stage_live_screener(
     stats["fundamentals_count"] = len(finalists)
     print(
         f"[Stage 2/2] Rank-of-Ranks pools ready: "
-        f"Institutional Stocks={len(stock_pool_rows):,} ({uptrend_pass_count} Uptrend PASS, {uptrend_rs80_count} D+R), "
+        f"Institutional Stocks={len(stock_pool_rows):,} ({uptrend_pass_count} Stage2 PASS, {uptrend_rs80_count} D+R, "
+        f"{vcp_count} VCP, {pp_count} PocketPivots, {bluedot_count} BlueDots), "
         f"ETFs/ETNs={len(etf_pool_rows):,} ({etf_uptrend_rs80_count} D+R), "
-        f"Excluded={stats['excluded_total_count']:,} ({excluded_spac_count} SPACs + {excluded_liquidity_count} illiquid). "
+        f"Excluded={stats['excluded_total_count']:,}. "
         f"Fetching fundamentals for top {len(finalists)} stock finalists...",
         file=sys.stderr,
         flush=True,
@@ -1625,85 +2191,10 @@ def run_two_stage_live_screener(
 
     results: List[StockScreenResult] = []
     for r in finalists:
-        t = r["ticker"]
-        rs_rating = r["rs_rating"]
-        rs_pass = r["rs_pass"]
-        fund = fundamentals.get(t, StockFundamentals(ticker=t))
+        fund = fundamentals.get(r["ticker"], StockFundamentals(ticker=r["ticker"]))
+        results.append(_build_screen_result(r, fund, r))
 
-        latest_eps = fund.eps_yoy_quarters[-1] if fund.eps_yoy_quarters else None
-        latest_sales = fund.sales_yoy_quarters[-1] if fund.sales_yoy_quarters else None
-        eps_50_plus = latest_eps is not None and latest_eps >= 50.0
-        code_33 = check_code_33(fund)
-
-        score = r["tech_score"]
-        score += 10.0 if eps_50_plus else 0.0
-        score += 10.0 if code_33 else 0.0
-
-        results.append(
-            StockScreenResult(
-                ticker=t,
-                sector=fund.sector,
-                close=r["close"],
-                high_52w=r["high_52w"],
-                dist_from_52w_high_pct=r["dist_from_52w_high_pct"],
-                sma_50=r["sma_50"],
-                sma_200=r["sma_200"],
-                uptrend_template_pass=r["uptrend_template_pass"],
-                uptrend_checks=r["uptrend_checks"],
-                return_12m_pct=r["return_12m_pct"],
-                rs_rating=rs_rating,
-                rs_pass=rs_pass,
-                rs_line_new_high=r["rs_line_new_high"],
-                prior_gain_pct=r["prior_gain_pct"],
-                mvp_status=r["mvp_status"],
-                mvp_details=r["mvp_details"],
-                up_vol_gt_down_vol=r["up_vol_gt_down_vol"],
-                inst_accumulation_days_20d=r["inst_accumulation_days_20d"],
-                breakout_volume_surge=r["breakout_volume_surge"],
-                latest_eps_yoy_pct=latest_eps,
-                latest_sales_yoy_pct=latest_sales,
-                eps_yoy_history=fund.eps_yoy_quarters,
-                sales_yoy_history=fund.sales_yoy_quarters,
-                margin_history=fund.margin_quarters,
-                eps_50_plus=eps_50_plus,
-                code_33=code_33,
-                recent_eps_beats=fund.recent_eps_beats,
-                fundamentals_provider=fund.provider_used,
-                drive_score=round(score, 1),
-                peer_pool=r["peer_pool"],
-                avg_dollar_vol_50=r["avg_dollar_vol_50"],
-                rs_6m=r.get("rs_6m"),
-                rs_3m=r.get("rs_3m"),
-                rs_1w_ago=r.get("rs_1w_ago"),
-                rs_2w_ago=r.get("rs_2w_ago"),
-                rs_1m_ago=r.get("rs_1m_ago"),
-                rs_3m_ago=r.get("rs_3m_ago"),
-                rs_delta_1w=r.get("rs_delta_1w"),
-                rs_delta_1m=r.get("rs_delta_1m"),
-                rs_trend=r.get("rs_trend", "Neutral"),
-                rs_trajectory=r.get("rs_trajectory", ""),
-            )
-        )
-
-    # I: Sector grouping & true leader ranking among finalists
-    sectors: Dict[str, List[StockScreenResult]] = {}
-    for res in results:
-        sectors.setdefault(res.sector, []).append(res)
-
-    for _sec, group in sectors.items():
-        group.sort(
-            key=lambda x: (
-                x.rs_rating,
-                -x.dist_from_52w_high_pct,
-                x.prior_gain_pct,
-                x.latest_eps_yoy_pct if x.latest_eps_yoy_pct is not None else -999.0,
-            ),
-            reverse=True,
-        )
-        for idx, item in enumerate(group, start=1):
-            item.sector_rank = idx
-            item.is_sector_leader = idx == 1 and item.uptrend_template_pass and item.rs_pass
-
+    stats["top_industries"] = _rank_sectors_and_industries(results)
     results.sort(key=lambda x: x.drive_score, reverse=True)
     stats["elapsed_seconds"] = round(time.time() - t0, 1)
     return market, results, stock_pool_rows, etf_pool_rows, rs_panels_by_pool, stats
@@ -1859,12 +2350,32 @@ def print_report(
     print(
         f"    Close: {market.close} | 20-SMA: {market.sma_20} "
         f"({'Above' if market.above_sma_20 else 'Below'}) | "
-        f"Dist Days (1M): {market.distribution_days_1m}/4"
+        f"Active Dist Days ({market.dist_window_days}d): {market.distribution_days_1m}/5 "
+        f"(Expired +5%: {market.expired_dist_days})"
     )
     print(
-        f"    FTD Detected: {'Yes (' + str(market.ftd_date) + ')' if market.ftd_detected else 'No'} | "
-        f"MACD Bullish: {'Yes' if market.macd_bullish else 'No'}"
+        f"    FTD (Day 4+): {'Yes (' + str(market.ftd_date) + ')' if market.ftd_detected else 'No'} | "
+        f"MACD Bullish: {'Yes' if market.macd_bullish else 'No'} | "
+        f"Power Trend: {'ON' if market.power_trend else 'OFF'}"
     )
+    if universe_stats:
+        qqq_t = universe_stats.get("qqq_timing")
+        if qqq_t is not None:
+            print(
+                f"    QQQ Confirm : {qqq_t.status_label} | Close={qqq_t.close} | "
+                f"Active Dist={qqq_t.distribution_days_1m}/5 (Exp:{qqq_t.expired_dist_days}) | "
+                f"PowerTrend={'ON' if qqq_t.power_trend else 'OFF'}"
+            )
+        ro = universe_stats.get("risk_on_info")
+        if ro:
+            print(f"    XLY/XLP     : {ro['ratio']} vs 50MA {ro['sma50']} -> {ro['regime']}")
+        br = universe_stats.get("breadth") or {}
+        if br:
+            print(
+                f"    Breadth     : >50MA={br['pct_above_50ma']}% [{br['breadth_tone']}] | "
+                f">200MA={br['pct_above_200ma']}% | Stage2={br['pct_stage2_pass']}% | "
+                f"52W NH/NL={br['new_highs_52w']}/{br['new_lows_52w']} (Net {br['net_new_highs']:+d}, H/L={br['high_low_pct']}%)"
+            )
     print("-" * 78)
 
     if universe_stats:
@@ -1881,15 +2392,25 @@ def print_report(
             f"OHLCV >= 221d ({universe_stats['downloaded_count']:,}/{universe_stats['universe_total']:,} listed)"
         )
         print(
-            f"Signals : {universe_stats['uptrend_pass_count']:,} Uptrend PASS (D) | "
-            f"{universe_stats['uptrend_and_rs80_count']:,} Uptrend + RS>=80 (D+R) | "
-            f"{universe_stats['stepdown_warning_count']:,} Step-Down Warnings | "
-            f"{universe_stats['fundamentals_count']:,} Enriched (I+E) in {universe_stats['elapsed_seconds']}s"
+            f"Signals : {universe_stats['uptrend_pass_count']:,} Stage2 PASS (D) | "
+            f"{universe_stats['uptrend_and_rs80_count']:,} D+R>=80 | "
+            f"{universe_stats.get('vcp_tight_count', 0):,} VCP | "
+            f"{universe_stats.get('pocket_pivot_count', 0):,} PocketPivot | "
+            f"{universe_stats.get('blue_dot_count', 0):,} BlueDot | "
+            f"{universe_stats['stepdown_warning_count']:,} Step-Down | "
+            f"{universe_stats['fundamentals_count']:,} Enriched in {universe_stats['elapsed_seconds']}s"
         )
+        top_inds = universe_stats.get("top_industries") or []
+        if top_inds:
+            top_ind_str = " | ".join(
+                f"#{d['industry_group_rank']} {d['industry']} (n={d['count']}, avgRS={d['avg_rs']})"
+                for d in top_inds[:5]
+            )
+            print(f"Top Ind : {top_ind_str}")
     else:
         qualified = [r for r in results if r.uptrend_template_pass]
         print(
-            f"Screened {len(results)} stocks -> {len(qualified)} passed Uptrend Template (D)"
+            f"Screened {len(results)} stocks -> {len(qualified)} passed Stage 2 Trend Template (D)"
         )
 
     display_results = results[:top_n] if top_n > 0 else results
@@ -1898,40 +2419,66 @@ def print_report(
     print("-" * 78)
 
     for rank, r in enumerate(display_results, start=1):
-        leader_tag = " [SECTOR #1 LEADER]" if r.is_sector_leader else ""
-        breakout_tag = " [BREAKOUT +50% VOL!]" if r.breakout_volume_surge else ""
-        code33_tag = " [CODE 33]" if r.code_33 else ""
-        warn_tag = " [RS STEP-DOWN!]" if r.rs_trend == "Step-Down Warning" else ""
+        tags = []
+        if r.is_industry_leader:
+            tags.append("[INDUSTRY #1 LEADER]")
+        elif r.is_sector_leader:
+            tags.append("[SECTOR #1 LEADER]")
+        if r.rs_new_high_before_price:
+            tags.append("[BLUE DOT / RSNHBP]")
+        if r.vcp_tight:
+            tags.append("[VCP TIGHT]")
+        if r.pocket_pivot:
+            tags.append("[POCKET PIVOT]")
+        if r.breakout_volume_surge:
+            tags.append("[BREAKOUT +50% VOL]")
+        if r.code_33:
+            tags.append("[CODE 33]")
+        if r.eps_turnaround:
+            tags.append("[TURNAROUND]")
+        if r.is_extended:
+            tags.append("[EXTENDED!]")
+        if r.earnings_soon and r.days_to_earnings is not None:
+            tags.append(f"[EARNINGS {r.days_to_earnings}D!]")
+        if r.rs_trend == "Step-Down Warning":
+            tags.append("[RS STEP-DOWN!]")
+
+        ind_label = f"{r.industry} (Grp#{r.industry_group_rank}, #{r.industry_stock_rank})" if r.industry != "Unknown" else f"{r.sector} (#{r.sector_rank})"
         print(
-            f"#{rank:<3} {r.ticker:<8} | Score: {r.drive_score:>5.1f} | Sector: {r.sector} (#{r.sector_rank})"
-            f"{leader_tag}{breakout_tag}{code33_tag}{warn_tag}"
+            f"#{rank:<3} {r.ticker:<8} | Score: {r.drive_score:>5.1f} | {ind_label}"
+            f"{(' ' + ' '.join(tags)) if tags else ''}"
         )
         print(
-            f"   D: Uptrend={'PASS' if r.uptrend_template_pass else 'FAIL'} "
-            f"(Close={r.close}, 50MA={r.sma_50}, 200MA={r.sma_200}, "
-            f"Dist52wH={r.dist_from_52w_high_pct:.1f}%, 50d$Vol={_fmt_dvol(r.avg_dollar_vol_50)})"
+            f"   D: Stage2={'PASS' if r.uptrend_template_pass else 'FAIL'} "
+            f"(Close={r.close}, 50/150/200MA={r.sma_50}/{r.sma_150}/{r.sma_200}, "
+            f"Off52wH={r.dist_from_52w_high_pct:.1f}%, +52wL={r.above_52w_low_pct:.0f}%, 50d$Vol={_fmt_dvol(r.avg_dollar_vol_50)})"
         )
         rs6_s = str(r.rs_6m) if r.rs_6m is not None else "N/A"
         rs3_s = str(r.rs_3m) if r.rs_3m is not None else "N/A"
+        fip_s = f"{r.fip_label}({r.fip_id:+.2f})" if r.fip_id is not None else "N/A"
         print(
             f"   R: RS_12M={r.rs_rating} ({'PASS>=80' if r.rs_pass else 'LOW'}) | "
-            f"RS_6M={rs6_s} | RS_3M={rs3_s} | 12M_Ret={r.return_12m_pct:+.1f}% | "
-            f"RS_Line_NewHigh={r.rs_line_new_high}"
+            f"RS_6M={rs6_s} | RS_3M={rs3_s} | FIP={fip_s} | "
+            f"RS_NewHigh={r.rs_line_new_high} (BlueDot={r.rs_new_high_before_price})"
         )
         print(
             f"      RS_Trajectory=[{r.rs_trajectory}] | Trend={r.rs_trend}"
         )
         print(
-            f"   V: MVP={r.mvp_status} | Inst_Acc_Days(20d)={r.inst_accumulation_days_20d}"
+            f"   V: MVP={r.mvp_status} | Up/DnVol(50d)={r.up_down_vol_ratio_50:.2f}x | "
+            f"VCP={r.vcp_tight}(10dRng={r.range_10d_pct:.1f}%,VDU={r.vdu_ratio:.2f}) | "
+            f"PP={r.pocket_pivot} | Ext50MA={r.ext_from_50ma_atr:+.1f}ATR"
         )
         print(
             f"   E: EPS_YoY=[{_fmt_trend(r.eps_yoy_history)}] | "
             f"Sales_YoY=[{_fmt_trend(r.sales_yoy_history)}]"
         )
         margin_str = " -> ".join(f"{m:.1f}%" for m in r.margin_history) if r.margin_history else "N/A"
+        surp_s = f"{r.latest_eps_surprise_pct:+.1f}%" if r.latest_eps_surprise_pct is not None else "N/A"
+        earn_s = f"{r.days_to_earnings}d" if r.days_to_earnings is not None else "N/A"
         print(
-            f"      Margins=[{margin_str}] | Beats={r.recent_eps_beats} | "
-            f"Code33={r.code_33} | Source={r.fundamentals_provider}"
+            f"      Margins=[{margin_str}] | Beats={r.recent_eps_beats} (LastSurp={surp_s}) | "
+            f"Code33={r.code_33} | NextEarn={earn_s} | Source={r.fundamentals_provider}"
         )
         print()
 
@@ -1944,7 +2491,7 @@ def print_report(
                 f"#{idx:<2} {e['ticker']:<7} | RS_12M={e['rs_rating']:>2} | "
                 f"RS_6M={str(e.get('rs_6m', 'N/A')):>3} | RS_3M={str(e.get('rs_3m', 'N/A')):>3} | "
                 f"Close={e['close']:>7.2f} | 50d$Vol={_fmt_dvol(e['avg_dollar_vol_50']):>7} | "
-                f"Uptrend={'PASS' if e['uptrend_template_pass'] else 'FAIL':<4} | "
+                f"Stage2={'PASS' if e['uptrend_template_pass'] else 'FAIL':<4} | "
                 f"Trend={e.get('rs_trend', 'Neutral'):<17} | [{e.get('rs_trajectory', '')}]"
             )
         print()
@@ -1959,10 +2506,19 @@ def export_csv(results: List[StockScreenResult], output_path: Path) -> None:
             "sector": r.sector,
             "sector_rank": r.sector_rank,
             "is_sector_leader": r.is_sector_leader,
+            "industry": r.industry,
+            "industry_group_rank": r.industry_group_rank,
+            "industry_stock_rank": r.industry_stock_rank,
+            "is_industry_leader": r.is_industry_leader,
             "close": r.close,
             "avg_dollar_vol_50": int(r.avg_dollar_vol_50),
             "high_52w": r.high_52w,
+            "low_52w": r.low_52w,
             "dist_from_52w_high_pct": r.dist_from_52w_high_pct,
+            "above_52w_low_pct": r.above_52w_low_pct,
+            "sma_50": r.sma_50,
+            "sma_150": r.sma_150,
+            "sma_200": r.sma_200,
             "uptrend_template_pass": r.uptrend_template_pass,
             "rs_rating": r.rs_rating,
             "rs_6m": r.rs_6m,
@@ -1976,18 +2532,34 @@ def export_csv(results: List[StockScreenResult], output_path: Path) -> None:
             "rs_trend": r.rs_trend,
             "rs_trajectory": r.rs_trajectory,
             "rs_line_new_high": r.rs_line_new_high,
+            "rs_new_high_before_price": r.rs_new_high_before_price,
+            "fip_id": r.fip_id,
+            "fip_label": r.fip_label,
             "return_12m_pct": r.return_12m_pct,
             "prior_gain_pct": r.prior_gain_pct,
             "mvp_status": r.mvp_status,
+            "up_down_vol_ratio_50": r.up_down_vol_ratio_50,
             "inst_accumulation_days_20d": r.inst_accumulation_days_20d,
             "breakout_volume_surge": r.breakout_volume_surge,
+            "atr_pct": r.atr_pct,
+            "range_10d_pct": r.range_10d_pct,
+            "vdu_ratio": r.vdu_ratio,
+            "vcp_tight": r.vcp_tight,
+            "pocket_pivot": r.pocket_pivot,
+            "ext_from_50ma_atr": r.ext_from_50ma_atr,
+            "ext_from_21ema_atr": r.ext_from_21ema_atr,
+            "is_extended": r.is_extended,
             "latest_eps_yoy_pct": r.latest_eps_yoy_pct,
             "latest_sales_yoy_pct": r.latest_sales_yoy_pct,
             "eps_yoy_history": _fmt_trend(r.eps_yoy_history),
             "sales_yoy_history": _fmt_trend(r.sales_yoy_history),
             "margin_history": " -> ".join(f"{m:.1f}%" for m in r.margin_history),
             "code_33": r.code_33,
+            "eps_turnaround": r.eps_turnaround,
             "recent_eps_beats": r.recent_eps_beats,
+            "latest_eps_surprise_pct": r.latest_eps_surprise_pct,
+            "days_to_earnings": r.days_to_earnings,
+            "earnings_soon": r.earnings_soon,
             "fundamentals_provider": r.fundamentals_provider,
         }
         for r in results
@@ -2016,18 +2588,33 @@ def export_all_technicals_csv(tech_rows: List[Dict[str, Any]], output_path: Path
             "rs_trend": r.get("rs_trend", "Neutral"),
             "rs_trajectory": r.get("rs_trajectory", ""),
             "rs_line_new_high": r["rs_line_new_high"],
+            "rs_new_high_before_price": r.get("rs_new_high_before_price", False),
+            "fip_id": r.get("fip_id"),
+            "fip_label": r.get("fip_label", "N/A"),
             "close": r["close"],
             "avg_vol_50": int(r["avg_vol_50"]),
             "avg_dollar_vol_50": int(r["avg_dollar_vol_50"]),
             "high_52w": r["high_52w"],
+            "low_52w": r.get("low_52w", 0.0),
             "dist_from_52w_high_pct": r["dist_from_52w_high_pct"],
+            "above_52w_low_pct": r.get("above_52w_low_pct", 0.0),
             "sma_50": r["sma_50"],
+            "sma_150": r.get("sma_150", 0.0),
             "sma_200": r["sma_200"],
             "return_12m_pct": r["return_12m_pct"],
             "prior_gain_pct": r["prior_gain_pct"],
             "mvp_status": r["mvp_status"],
+            "up_down_vol_ratio_50": r.get("up_down_vol_ratio_50", 1.0),
             "inst_accumulation_days_20d": r["inst_accumulation_days_20d"],
             "breakout_volume_surge": r["breakout_volume_surge"],
+            "atr_pct": r.get("atr_pct", 0.0),
+            "range_10d_pct": r.get("range_10d_pct", 0.0),
+            "vdu_ratio": r.get("vdu_ratio", 1.0),
+            "vcp_tight": r.get("vcp_tight", False),
+            "pocket_pivot": r.get("pocket_pivot", False),
+            "ext_from_50ma_atr": r.get("ext_from_50ma_atr", 0.0),
+            "ext_from_21ema_atr": r.get("ext_from_21ema_atr", 0.0),
+            "is_extended": r.get("is_extended", False),
         }
         for r in tech_rows
     ]
@@ -2088,52 +2675,99 @@ def export_markdown_summary(
     top_n: int = 50,
 ) -> None:
     lines: List[str] = [
-        "## DRIVE Momentum Stock Screener Report (v2 — Rank-of-Ranks RS Edition)",
+        "## DRIVE Momentum Stock Screener Report (v2 — Upgraded 5-Pillar + Rank-of-Ranks RS)",
         "",
-        f"### Market Timing (`{market.benchmark}` as of {market.as_of_date}): **{market.status_label}**",
-        f"- **Close**: `{market.close}` | **20-SMA**: `{market.sma_20}` ({'Above' if market.above_sma_20 else 'Below'})",
-        f"- **Distribution Days (1M)**: `{market.distribution_days_1m}/4` | **FTD**: `{'Yes (' + str(market.ftd_date) + ')' if market.ftd_detected else 'No'}` | **MACD Bullish**: `{'Yes' if market.macd_bullish else 'No'}`",
-        "",
+        f"### D — Market Timing (`{market.benchmark}` as of {market.as_of_date}): **{market.status_label}**",
+        f"- **Close**: `{market.close}` | **20-SMA**: `{market.sma_20}` ({'Above' if market.above_sma_20 else 'Below'}) | **Power Trend**: `{'ON' if market.power_trend else 'OFF'}`",
+        f"- **Active Dist Days ({market.dist_window_days}d)**: `{market.distribution_days_1m}/5` (`{market.expired_dist_days}` expired via +5% rally) | **FTD (Day 4+)**: `{'Yes (' + str(market.ftd_date) + ')' if market.ftd_detected else 'No'}` | **MACD Bullish**: `{'Yes' if market.macd_bullish else 'No'}`",
     ]
 
     if universe_stats:
+        qqq_t = universe_stats.get("qqq_timing")
+        if qqq_t is not None:
+            lines.append(
+                f"- **QQQ Dual-Index**: **{qqq_t.status_label}** (Close `{qqq_t.close}`, Active Dist `{qqq_t.distribution_days_1m}/5`, Power Trend `{'ON' if qqq_t.power_trend else 'OFF'}`)"
+            )
+        ro = universe_stats.get("risk_on_info")
+        if ro:
+            lines.append(f"- **Risk-On Ratio (`XLY/XLP`)**: `{ro['ratio']}` vs 50MA `{ro['sma50']}` -> **{ro['regime']}**")
+        br = universe_stats.get("breadth") or {}
+        if br:
+            lines.append(
+                f"- **Full-Market Internal Breadth**: `>50MA`: `{br['pct_above_50ma']}%` ({br['breadth_tone']}) | `>200MA`: `{br['pct_above_200ma']}%` | `Stage 2 Pass`: `{br['pct_stage2_pass']}%` | `52W NH/NL`: `{br['new_highs_52w']}/{br['new_lows_52w']}` (Net `{br['net_new_highs']:+d}`, H/L `{br['high_low_pct']}%`)"
+            )
         lines.extend([
-            "### 4-Pillar Rank-of-Ranks Screening Funnel",
+            "",
+            "### Screening Funnel & Signal Counts",
             f"- **Universe**: {universe_stats['universe_label']}",
-            f"- **Pillar 1 — Independent Peer Pools** (Close >= `${universe_stats['min_price']:g}`, 50d Avg $Vol >= `{_fmt_dvol(universe_stats['min_dollar_vol'])}`):",
-            f"  - **Pool 1 — Institutional Stocks**: `{universe_stats['stock_pool_count']:,}` (`{universe_stats['uptrend_pass_count']:,}` Uptrend PASS | `{universe_stats['uptrend_and_rs80_count']:,}` Uptrend + RS>=80 | `{universe_stats['stepdown_warning_count']:,}` Step-Down Warnings)",
-            f"  - **Pool 2 — ETFs / ETNs**: `{universe_stats['etf_pool_count']:,}` (`{universe_stats['etf_uptrend_and_rs80_count']:,}` Uptrend + RS>=80)",
+            f"- **Independent Peer Pools** (Close >= `${universe_stats['min_price']:g}`, 50d Avg $Vol >= `{_fmt_dvol(universe_stats['min_dollar_vol'])}`):",
+            f"  - **Pool 1 — Institutional Stocks**: `{universe_stats['stock_pool_count']:,}` (`{universe_stats['uptrend_pass_count']:,}` Stage 2 PASS | `{universe_stats['uptrend_and_rs80_count']:,}` D+R>=80 | `{universe_stats.get('vcp_tight_count', 0):,}` VCP Tight | `{universe_stats.get('pocket_pivot_count', 0):,}` Pocket Pivots | `{universe_stats.get('blue_dot_count', 0):,}` Blue Dots | `{universe_stats['stepdown_warning_count']:,}` Step-Down Warnings)",
+            f"  - **Pool 2 — ETFs / ETNs**: `{universe_stats['etf_pool_count']:,}` (`{universe_stats['etf_uptrend_and_rs80_count']:,}` Stage 2 + RS>=80)",
             f"  - **Pool 3 — Excluded (Unrated)**: `{universe_stats['excluded_total_count']:,}` (`{universe_stats['excluded_spac_count']:,}` SPACs + `{universe_stats['excluded_liquidity_count']:,}` Low-Price / Illiquid)",
-            f"- **Pillars 2–4 — Rank-of-Ranks RS**: 12M (`1M/2M/3M=50%`, `6M/9M/12M=50%`), 6M (`1W/2W/1M=50%`, `2M/3M/6M=50%`), 3M (`1W/2W/1M=65%`, `2M/3M=35%`) | **Enriched Finalists**: `{universe_stats['fundamentals_count']:,}` | **Runtime**: `{universe_stats['elapsed_seconds']}s`",
+            f"- **Enriched Finalists**: `{universe_stats['fundamentals_count']:,}` | **Runtime**: `{universe_stats['elapsed_seconds']}s`",
             "",
         ])
+
+        top_inds = universe_stats.get("top_industries") or []
+        if top_inds:
+            lines.extend([
+                "### I — Top Leading Granular Industry Groups",
+                "",
+                "| Rank | Industry Group | Sector | Stocks | Avg RS | Avg Score | Leader |",
+                "|---:|:---|:---|---:|---:|---:|:---|",
+            ])
+            for d in top_inds[:12]:
+                lines.append(
+                    f"| #{d['industry_group_rank']} | **{d['industry']}** | {d['sector']} | "
+                    f"{d['count']} | {d['avg_rs']:.1f} | {d['avg_score']:.1f} | **{d['leader']}** |"
+                )
+            lines.append("")
+    else:
+        lines.append("")
 
     display_results = results[:top_n] if top_n > 0 else results
     lines.extend([
         f"### Top {len(display_results)} Institutional Stock DRIVE Candidates",
         "",
-        "| # | Ticker | Score | Sector | Close | 50d $Vol | RS 12M/6M/3M | RS Trajectory (12M) | RS Trend | MVP | EPS YoY | Sales YoY | Tags |",
-        "|---:|:---|---:|:---|---:|---:|:---:|:---|:---|:---|---:|---:|:---|",
+        "| # | Ticker | Score | Industry (Grp#) | Close | 50d $Vol | RS 12M/6M/3M | RS Trajectory (12M) | Ext 50MA | Up/Dn Vol | EPS YoY | Sales YoY | Signals / Risk Tags |",
+        "|---:|:---|---:|:---|---:|---:|:---:|:---|---:|---:|---:|---:|:---|",
     ])
 
     for rank, r in enumerate(display_results, start=1):
         tags = []
-        if r.is_sector_leader:
-            tags.append("Leader #1")
-        if r.breakout_volume_surge:
-            tags.append("Breakout Vol")
+        if r.is_industry_leader:
+            tags.append("Ind #1")
+        elif r.is_sector_leader:
+            tags.append("Sec #1")
+        if r.rs_new_high_before_price:
+            tags.append("Blue Dot")
+        elif r.rs_line_new_high:
+            tags.append("RS High")
+        if r.vcp_tight:
+            tags.append("VCP")
+        if r.pocket_pivot:
+            tags.append("PocketPivot")
+        if r.mvp_status.startswith("Green"):
+            tags.append("Full MVP")
         if r.code_33:
             tags.append("Code 33")
-        if r.rs_line_new_high:
-            tags.append("RS New High")
-        eps_s = f"{r.latest_eps_yoy_pct:+.1f}%" if r.latest_eps_yoy_pct is not None else "N/A"
+        if r.eps_turnaround:
+            tags.append("Turnaround")
+        if r.is_extended:
+            tags.append("EXTENDED")
+        if r.earnings_soon and r.days_to_earnings is not None:
+            tags.append(f"Earn {r.days_to_earnings}d")
+        if r.rs_trend == "Step-Down Warning":
+            tags.append("Step-Down")
+
+        eps_s = f"{r.latest_eps_yoy_pct:+.1f}%" if r.latest_eps_yoy_pct is not None else ("Turnaround" if r.eps_turnaround else "N/A")
         sales_s = f"{r.latest_sales_yoy_pct:+.1f}%" if r.latest_sales_yoy_pct is not None else "N/A"
-        mvp_short = r.mvp_status.split(" ")[0]
         rs_triple = f"{r.rs_rating}/{r.rs_6m if r.rs_6m is not None else '-'}/{r.rs_3m if r.rs_3m is not None else '-'}"
+        ind_col = f"{r.industry} (#{r.industry_group_rank})" if r.industry != "Unknown" else f"{r.sector}"
         lines.append(
-            f"| {rank} | **{r.ticker}** | {r.drive_score:.1f} | {r.sector} (#{r.sector_rank}) | "
+            f"| {rank} | **{r.ticker}** | {r.drive_score:.1f} | {ind_col} | "
             f"{r.close:.2f} | {_fmt_dvol(r.avg_dollar_vol_50)} | `{rs_triple}` | `{r.rs_trajectory}` | "
-            f"{r.rs_trend} | {mvp_short} | {eps_s} | {sales_s} | {', '.join(tags)} |"
+            f"{r.ext_from_50ma_atr:+.1f}x | {r.up_down_vol_ratio_50:.2f}x | {eps_s} | {sales_s} | {', '.join(tags)} |"
         )
 
     # Pillar 4 highlight: Top former leaders currently flashing Step-Down Warning
@@ -2146,7 +2780,7 @@ def export_markdown_summary(
         if stepdowns:
             lines.extend([
                 "",
-                "### Pillar 4 Alert: Former Leaders Showing RS Step-Down (Top 15)",
+                "### R — Former Leaders Showing RS Step-Down (Top 15)",
                 "",
                 "| Ticker | Close | 50d $Vol | 12M Ret | RS 12M/6M/3M | Rolling RS Trajectory (12M) | 1M Delta |",
                 "|:---|---:|---:|---:|:---:|:---|---:|",
