@@ -178,6 +178,25 @@ class TestDriveFivePillarImprovements(unittest.TestCase):
         self.assertFalse(is_turn_clean)
         self.assertEqual(yoy_clean, [50.0, 60.0, 70.0, 80.0])
 
+    def test_i_sec_edgar_sic_mapping_and_formatting(self):
+        sic_to_sector = self.mod._sic_to_sector
+        fmt = self.mod._format_sic_description
+
+        self.assertEqual(sic_to_sector("3674", "SEMICONDUCTORS & RELATED DEVICES"), "Technology")
+        self.assertEqual(sic_to_sector("7372", "SERVICES-PREPACKAGED SOFTWARE"), "Technology")
+        self.assertEqual(sic_to_sector("2836", "BIOLOGICAL PRODUCTS, (NO DIAGNOSTIC SUBSTANCES)"), "Healthcare")
+        self.assertEqual(sic_to_sector("6798", "REAL ESTATE INVESTMENT TRUSTS"), "Real Estate")
+        self.assertEqual(sic_to_sector("4412", "DEEP SEA FOREIGN TRANSPORTATION OF FREIGHT"), "Industrials")
+        self.assertEqual(sic_to_sector("1311", "CRUDE PETROLEUM & NATURAL GAS"), "Energy")
+        self.assertEqual(sic_to_sector("4911", "ELECTRIC SERVICES"), "Utilities")
+        self.assertEqual(sic_to_sector("6021", "NATIONAL COMMERCIAL BANKS"), "Financial Services")
+        self.assertEqual(sic_to_sector("7900", "SERVICES-AMUSEMENT & RECREATION SERVICES"), "Communication Services")
+
+        self.assertEqual(fmt("SERVICES-PREPACKAGED SOFTWARE"), "Prepackaged Software")
+        self.assertEqual(fmt("SEMICONDUCTORS & RELATED DEVICES"), "Semiconductors & Related Devices")
+        self.assertEqual(fmt("RETAIL-CATALOG & MAIL-ORDER HOUSES"), "Catalog & Mail-Order Houses")
+        self.assertEqual(fmt("PHARMACEUTICAL PREPARATIONS, NEC"), "Pharmaceutical Preparations")
+
 
 if __name__ == "__main__":
     unittest.main()

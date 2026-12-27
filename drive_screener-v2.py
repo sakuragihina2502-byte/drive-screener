@@ -40,6 +40,7 @@ import logging
 import os
 import re
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -1893,40 +1894,318 @@ def download_price_history_batch(
     return bench_df, stock_data
 
 
+# ---------------------------------------------------------------------------
+# Official Free SEC EDGAR SIC Industry & Sector Lookup (Rate-Limit Safe)
+# ---------------------------------------------------------------------------
+
+_SEC_EDGAR_HEADERS = {
+    "User-Agent": "DRIVE-Momentum-Screener/2.2 (contact: drive-screener@users.noreply.github.com)",
+    "Accept-Encoding": "gzip, deflate",
+}
+
+_SEC_CIK_CACHE: Optional[Dict[str, str]] = None
+_SEC_CIK_LOCK = threading.Lock()
+_SEC_RATE_LOCK = threading.Lock()
+_SEC_LAST_REQ_TS = 0.0
+
+_SIC_PREFIX_STRIP_RE = re.compile(
+    r"^(SERVICES|RETAIL|WHOLESALE)-",
+    re.IGNORECASE,
+)
+
+
+def _format_sic_description(desc: str) -> str:
+    """Format SEC ALL-CAPS SIC descriptions into concise, readable Title Case."""
+    cleaned = desc.strip()
+    if not cleaned:
+        return "Unknown"
+    cleaned = _SIC_PREFIX_STRIP_RE.sub("", cleaned).strip()
+    # Replace ", NEC" (Not Elsewhere Classified) suffix for readability
+    cleaned = re.sub(r",?\s*\bNEC\b\.?$", "", cleaned, flags=re.IGNORECASE).strip()
+
+    acronyms = {"TV", "IT", "HVAC", "R&D", "REIT", "REITS", "AI", "EV", "LNG"}
+    small_words = {"and", "or", "of", "the", "for", "in", "to", "with", "on", "by", "ex", "excl."}
+    words = cleaned.split()
+    out_words: List[str] = []
+    for idx, w in enumerate(words):
+        upper_w = w.upper()
+        if upper_w in acronyms:
+            out_words.append(upper_w)
+        elif w == "&":
+            out_words.append("&")
+        elif idx > 0 and w.lower() in small_words:
+            out_words.append(w.lower())
+        else:
+            # Handle hyphenated words cleanly (e.g. MAIL-ORDER -> Mail-Order)
+            parts = [p.capitalize() if p.upper() not in acronyms else p.upper() for p in w.split("-")]
+            out_words.append("-".join(parts))
+    return " ".join(out_words) or "Unknown"
+
+
+def _sic_to_sector(sic_code: str, sic_desc: str = "") -> str:
+    """
+    Map official 4-digit SEC Standard Industrial Classification (SIC) code (0100-9999)
+    to standard 11 equity sectors (GICS-aligned).
+    """
+    try:
+        code = int(str(sic_code).strip())
+    except (ValueError, TypeError):
+        return "Unknown"
+
+    desc_u = sic_desc.upper()
+
+    # Real Estate & REITs
+    if code == 6798 or (6500 <= code <= 6599) or "REAL ESTATE INVESTMENT TRUST" in desc_u:
+        return "Real Estate"
+
+    # Healthcare (Pharma, Biotech, Medical Devices, Drug Retail/Wholesale, Health Services)
+    if (
+        (2830 <= code <= 2836)
+        or (3840 <= code <= 3851)
+        or code in {5047, 5122, 5912}
+        or (8000 <= code <= 8099)
+    ):
+        return "Healthcare"
+
+    # Technology (Computers, Semis, Comm Equipment, Instruments, Software & Data Processing)
+    if (
+        (3570 <= code <= 3579)
+        or (3660 <= code <= 3679)
+        or (3690 <= code <= 3699)
+        or (3812 <= code <= 3829)
+        or code in {5045, 5734}
+        or (7370 <= code <= 7379)
+    ):
+        return "Technology"
+
+    # Communication Services (Telecom, Broadcasting, Advertising, Media/Entertainment/Sports)
+    if (
+        (4800 <= code <= 4899)
+        or (7310 <= code <= 7319)
+        or (7800 <= code <= 7999)
+        or (2700 <= code <= 2749)
+    ):
+        return "Communication Services"
+
+    # Energy (Coal, Oil & Gas Extraction/Services, Petroleum Refining, Pipelines)
+    if (
+        (1200 <= code <= 1399)
+        or (2900 <= code <= 2999)
+        or (4600 <= code <= 4699)
+        or code in {5171, 5172, 5541}
+    ):
+        return "Energy"
+
+    # Utilities (Electric, Gas & Water/Sanitary Services)
+    if 4900 <= code <= 4999:
+        return "Utilities"
+
+    # Financial Services (Banks, Credit, Brokers, Insurance, Investment Offices)
+    if 6000 <= code <= 6799:
+        return "Financial Services"
+
+    # Consumer Defensive (Agriculture, Food/Beverage/Tobacco, Household/Personal Care, Grocery)
+    if (
+        (100 <= code <= 999)
+        or (2000 <= code <= 2199)
+        or (2840 <= code <= 2844)
+        or (5140 <= code <= 5199)
+        or (5400 <= code <= 5499)
+        or code == 5331
+    ):
+        return "Consumer Defensive"
+
+    # Basic Materials (Metal Mining, Quarrying, Wood, Paper, Chemicals, Stone/Glass, Primary Metals)
+    if (
+        (1000 <= code <= 1099)
+        or (1400 <= code <= 1499)
+        or (2400 <= code <= 2499)
+        or (2600 <= code <= 2699)
+        or (2800 <= code <= 2899)
+        or (3200 <= code <= 3399)
+    ):
+        return "Basic Materials"
+
+    # Consumer Cyclical (Apparel, Furniture, Auto, Retail, Restaurants, Lodging, Personal Services)
+    if (
+        (2200 <= code <= 2399)
+        or (2500 <= code <= 2599)
+        or (3000 <= code <= 3199)
+        or (3710 <= code <= 3719)
+        or (3900 <= code <= 3999)
+        or (5200 <= code <= 5999)
+        or (7000 <= code <= 7299)
+        or (7500 <= code <= 7699)
+    ):
+        return "Consumer Cyclical"
+
+    # Industrials (Construction, Machinery, Aerospace/Defense, Transport/Shipping, Business Services, Engineering)
+    if (
+        (1500 <= code <= 1799)
+        or (2750 <= code <= 2799)
+        or (3400 <= code <= 3899)
+        or (4000 <= code <= 4799)
+        or (5000 <= code <= 5139)
+        or (7300 <= code <= 7399)
+        or (8100 <= code <= 8999)
+    ):
+        return "Industrials"
+
+    return "Unknown"
+
+
+def _get_sec_cik_map(timeout: int = 25) -> Dict[str, str]:
+    """
+    Lazily load and cache the official SEC EDGAR Ticker -> 10-digit CIK dictionary
+    from company_tickers.json (+ company_tickers_exchange.json). Thread-safe.
+    """
+    global _SEC_CIK_CACHE
+    if _SEC_CIK_CACHE is not None:
+        return _SEC_CIK_CACHE
+
+    with _SEC_CIK_LOCK:
+        if _SEC_CIK_CACHE is not None:
+            return _SEC_CIK_CACHE
+
+        cik_map: Dict[str, str] = {}
+        # Primary: company_tickers.json
+        try:
+            resp = requests.get(
+                "https://www.sec.gov/files/company_tickers.json",
+                headers=_SEC_EDGAR_HEADERS,
+                timeout=timeout,
+            )
+            resp.raise_for_status()
+            for item in resp.json().values():
+                raw_t = str(item.get("ticker", "")).strip().upper()
+                cik_val = item.get("cik_str")
+                if raw_t and cik_val is not None:
+                    cik10 = f"{int(cik_val):010d}"
+                    cik_map[raw_t] = cik10
+                    if "." in raw_t:
+                        cik_map[raw_t.replace(".", "-")] = cik10
+                    if "-" in raw_t:
+                        cik_map[raw_t.replace("-", ".")] = cik10
+        except Exception as exc:
+            print(f"[WARN] SEC EDGAR company_tickers.json lookup failed: {exc}", file=sys.stderr)
+
+        # Supplement: company_tickers_exchange.json (covers additional exchange-listed / ADR tickers)
+        try:
+            resp = requests.get(
+                "https://www.sec.gov/files/company_tickers_exchange.json",
+                headers=_SEC_EDGAR_HEADERS,
+                timeout=timeout,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            fields = payload.get("fields", [])
+            rows = payload.get("data", [])
+            if "cik" in fields and "ticker" in fields:
+                cik_idx = fields.index("cik")
+                t_idx = fields.index("ticker")
+                for row in rows:
+                    raw_t = str(row[t_idx]).strip().upper()
+                    cik_val = row[cik_idx]
+                    if raw_t and cik_val is not None and raw_t not in cik_map:
+                        cik10 = f"{int(cik_val):010d}"
+                        cik_map[raw_t] = cik10
+                        if "." in raw_t:
+                            cik_map.setdefault(raw_t.replace(".", "-"), cik10)
+                        if "-" in raw_t:
+                            cik_map.setdefault(raw_t.replace("-", "."), cik10)
+        except Exception:
+            pass
+
+        _SEC_CIK_CACHE = cik_map
+        return _SEC_CIK_CACHE
+
+
+def fetch_sec_edgar_sic_industry(ticker: str, timeout: int = 15) -> Tuple[str, str, Optional[str]]:
+    """
+    Fetch official SEC EDGAR SIC code & description for `ticker` via data.sec.gov/submissions,
+    respecting SEC Fair Access rate limit (<= ~7 req/s).
+    Returns (sector, formatted_industry, sic_code).
+    """
+    global _SEC_LAST_REQ_TS
+    cik_map = _get_sec_cik_map()
+    sym = ticker.strip().upper()
+    cik10 = cik_map.get(sym) or cik_map.get(sym.replace("-", ".")) or cik_map.get(sym.replace(".", "-"))
+    if not cik10:
+        return "Unknown", "Unknown", None
+
+    # Thread-safe polite rate limiter (~7 req/s, well under SEC EDGAR's 10 req/s cap)
+    with _SEC_RATE_LOCK:
+        now = time.monotonic()
+        wait = 0.14 - (now - _SEC_LAST_REQ_TS)
+        if wait > 0:
+            time.sleep(wait)
+        _SEC_LAST_REQ_TS = time.monotonic()
+
+    try:
+        url = f"https://data.sec.gov/submissions/CIK{cik10}.json"
+        resp = requests.get(url, headers=_SEC_EDGAR_HEADERS, timeout=timeout)
+        resp.raise_for_status()
+        data = resp.json()
+        sic_code = str(data.get("sic") or "").strip()
+        sic_desc = str(data.get("sicDescription") or "").strip()
+        if not sic_code and not sic_desc:
+            return "Unknown", "Unknown", None
+        sector = _sic_to_sector(sic_code, sic_desc)
+        industry = _format_sic_description(sic_desc) if sic_desc else f"SIC {sic_code}"
+        return sector, industry, (sic_code or None)
+    except Exception as exc:
+        print(f"[WARN] SEC EDGAR SIC lookup failed for {ticker} (CIK {cik10}): {exc}", file=sys.stderr)
+        return "Unknown", "Unknown", None
+
+
 def _fetch_fundamentals_for_ticker(
     ticker: str,
     provider: str = "auto",
     av_api_key: Optional[str] = None,
     finnhub_api_key: Optional[str] = None,
 ) -> StockFundamentals:
-    """Fetch and merge fundamentals for a single ticker using the selected provider strategy."""
+    """Fetch and merge fundamentals for a single ticker, with official SEC EDGAR SIC fallback."""
     base_fund = fetch_fundamentals_yfinance(ticker)
 
     if provider == "yfinance":
-        return base_fund
-    if provider == "yahooquery":
-        return merge_fundamentals(base_fund, fetch_fundamentals_yahooquery(ticker))
-    if provider == "alpha_vantage":
+        chosen = base_fund
+    elif provider == "yahooquery":
+        chosen = merge_fundamentals(base_fund, fetch_fundamentals_yahooquery(ticker))
+    elif provider == "alpha_vantage":
         if not av_api_key:
             raise RuntimeError("--fundamentals-provider alpha_vantage requires --av-key or ALPHAVANTAGE_API_KEY.")
-        return merge_fundamentals(base_fund, fetch_fundamentals_alpha_vantage(ticker, av_api_key))
-    if provider == "finnhub":
+        chosen = merge_fundamentals(base_fund, fetch_fundamentals_alpha_vantage(ticker, av_api_key))
+    elif provider == "finnhub":
         if not finnhub_api_key:
             raise RuntimeError("--fundamentals-provider finnhub requires --finnhub-key or FINNHUB_API_KEY.")
-        return merge_fundamentals(base_fund, fetch_fundamentals_finnhub(ticker, finnhub_api_key))
+        chosen = merge_fundamentals(base_fund, fetch_fundamentals_finnhub(ticker, finnhub_api_key))
+    else:
+        chosen = base_fund
+        if (
+            len(chosen.eps_yoy_quarters) < 3
+            or chosen.sector == "Unknown"
+            or chosen.industry == "Unknown"
+            or chosen.recent_eps_beats == 0
+        ):
+            chosen = merge_fundamentals(chosen, fetch_fundamentals_yahooquery(ticker))
+        if len(chosen.eps_yoy_quarters) < 3 and av_api_key:
+            chosen = merge_fundamentals(chosen, fetch_fundamentals_alpha_vantage(ticker, av_api_key))
+        if len(chosen.eps_yoy_quarters) < 3 and finnhub_api_key:
+            chosen = merge_fundamentals(chosen, fetch_fundamentals_finnhub(ticker, finnhub_api_key))
 
-    chosen = base_fund
-    if (
-        len(chosen.eps_yoy_quarters) < 3
-        or chosen.sector == "Unknown"
-        or chosen.industry == "Unknown"
-        or chosen.recent_eps_beats == 0
-    ):
-        chosen = merge_fundamentals(chosen, fetch_fundamentals_yahooquery(ticker))
-    if len(chosen.eps_yoy_quarters) < 3 and av_api_key:
-        chosen = merge_fundamentals(chosen, fetch_fundamentals_alpha_vantage(ticker, av_api_key))
-    if len(chosen.eps_yoy_quarters) < 3 and finnhub_api_key:
-        chosen = merge_fundamentals(chosen, fetch_fundamentals_finnhub(ticker, finnhub_api_key))
+    # Official free SEC EDGAR SIC fallback whenever Yahoo Finance throttles sector/industry
+    if chosen.sector == "Unknown" or chosen.industry == "Unknown":
+        sec_sector, sec_industry, _sic = fetch_sec_edgar_sic_industry(ticker)
+        filled = False
+        if chosen.sector == "Unknown" and sec_sector != "Unknown":
+            chosen.sector = sec_sector
+            filled = True
+        if chosen.industry == "Unknown" and sec_industry != "Unknown":
+            chosen.industry = sec_industry
+            filled = True
+        if filled and "sec_edgar" not in chosen.provider_used:
+            chosen.provider_used = f"{chosen.provider_used}+sec_edgar"
+
     return chosen
 
 
