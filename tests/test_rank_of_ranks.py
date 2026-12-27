@@ -118,8 +118,8 @@ class TestDriveFivePillarImprovements(unittest.TestCase):
         close[-1] = 101.2  # up day launching off 10MA (~99.9), <= 1.05 * 10MA
         high = close * 1.008
         low = close * 0.992
-        high[:-50] = close[:-50] * 1.035  # wider ATR earlier so ATR(10) < ATR(50)
-        low[:-50] = close[:-50] * 0.965
+        high[:-15] = close[:-15] * 1.035  # wider ATR inside 50d window so ATR(10) < ATR(50)
+        low[:-15] = close[:-15] * 0.965
         vol = np.full(280, 1_000_000.0)
         vol[-10:-1] = 500_000.0  # VDU: 10d avg vol < 0.80 * 50d avg vol
         vol[-1] = 900_000.0  # exceeds max down-day volume (500k) in prior 10 sessions -> Pocket Pivot!
