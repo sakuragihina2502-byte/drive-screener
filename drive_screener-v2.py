@@ -1898,15 +1898,29 @@ def download_price_history_batch(
 # Official Free SEC EDGAR SIC Industry & Sector Lookup (Rate-Limit Safe)
 # ---------------------------------------------------------------------------
 
-_SEC_EDGAR_HEADERS = {
-    "User-Agent": "DRIVE-Momentum-Screener/2.2 (contact: drive-screener@users.noreply.github.com)",
-    "Accept-Encoding": "gzip, deflate",
-}
+def _sec_edgar_headers(host: str = "www.sec.gov") -> Dict[str, str]:
+    """
+    Build SEC EDGAR Fair Access compliant headers.
+    SEC strictly requires `User-Agent: CompanyName ContactEmail@domain.com`
+    (no slashes/parentheses) plus `Accept-Encoding: gzip, deflate` and matching `Host`.
+    """
+    ua = os.environ.get("SEC_EDGAR_USER_AGENT", "DriveMomentumScreener research@drivescreener.org").strip()
+    return {
+        "User-Agent": ua,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Encoding": "gzip, deflate",
+        "Host": host,
+    }
+
 
 _SEC_CIK_CACHE: Optional[Dict[str, str]] = None
 _SEC_CIK_LOCK = threading.Lock()
 _SEC_RATE_LOCK = threading.Lock()
 _SEC_LAST_REQ_TS = 0.0
+_SEC_SESSION = requests.Session()
+
+_NASDAQ_INDUSTRY_CACHE: Optional[Dict[str, Tuple[str, str]]] = None
+_NASDAQ_INDUSTRY_LOCK = threading.Lock()
 
 _SIC_PREFIX_STRIP_RE = re.compile(
     r"^(SERVICES|RETAIL|WHOLESALE)-",
@@ -2054,6 +2068,38 @@ def _sic_to_sector(sic_code: str, sic_desc: str = "") -> str:
     return "Unknown"
 
 
+def _sec_get_json(url: str, host: str, timeout: int = 20, max_retries: int = 2) -> Dict[str, Any]:
+    """Rate-limited GET helper for SEC EDGAR JSON endpoints with polite retry on 429/5xx."""
+    global _SEC_LAST_REQ_TS
+    headers = _sec_edgar_headers(host)
+    last_exc: Optional[Exception] = None
+    for attempt in range(max_retries + 1):
+        with _SEC_RATE_LOCK:
+            now = time.monotonic()
+            wait = 0.14 - (now - _SEC_LAST_REQ_TS)
+            if wait > 0:
+                time.sleep(wait)
+            _SEC_LAST_REQ_TS = time.monotonic()
+        try:
+            resp = _SEC_SESSION.get(url, headers=headers, timeout=timeout)
+            if resp.status_code in {429, 500, 502, 503, 504} and attempt < max_retries:
+                time.sleep(0.6 * (attempt + 1))
+                continue
+            if resp.status_code == 403:
+                snippet = re.sub(r"\s+", " ", (resp.text or "")[:140]).strip()
+                raise requests.HTTPError(f"403 Forbidden ({url}) body={snippet!r}", response=resp)
+            resp.raise_for_status()
+            return resp.json()
+        except Exception as exc:
+            last_exc = exc
+            if attempt < max_retries and isinstance(exc, (requests.Timeout, requests.ConnectionError)):
+                time.sleep(0.5 * (attempt + 1))
+                continue
+            break
+    assert last_exc is not None
+    raise last_exc
+
+
 def _get_sec_cik_map(timeout: int = 25) -> Dict[str, str]:
     """
     Lazily load and cache the official SEC EDGAR Ticker -> 10-digit CIK dictionary
@@ -2070,13 +2116,12 @@ def _get_sec_cik_map(timeout: int = 25) -> Dict[str, str]:
         cik_map: Dict[str, str] = {}
         # Primary: company_tickers.json
         try:
-            resp = requests.get(
+            payload = _sec_get_json(
                 "https://www.sec.gov/files/company_tickers.json",
-                headers=_SEC_EDGAR_HEADERS,
+                host="www.sec.gov",
                 timeout=timeout,
             )
-            resp.raise_for_status()
-            for item in resp.json().values():
+            for item in payload.values():
                 raw_t = str(item.get("ticker", "")).strip().upper()
                 cik_val = item.get("cik_str")
                 if raw_t and cik_val is not None:
@@ -2091,13 +2136,11 @@ def _get_sec_cik_map(timeout: int = 25) -> Dict[str, str]:
 
         # Supplement: company_tickers_exchange.json (covers additional exchange-listed / ADR tickers)
         try:
-            resp = requests.get(
+            payload = _sec_get_json(
                 "https://www.sec.gov/files/company_tickers_exchange.json",
-                headers=_SEC_EDGAR_HEADERS,
+                host="www.sec.gov",
                 timeout=timeout,
             )
-            resp.raise_for_status()
-            payload = resp.json()
             fields = payload.get("fields", [])
             rows = payload.get("data", [])
             if "cik" in fields and "ticker" in fields:
@@ -2113,10 +2156,12 @@ def _get_sec_cik_map(timeout: int = 25) -> Dict[str, str]:
                             cik_map.setdefault(raw_t.replace(".", "-"), cik10)
                         if "-" in raw_t:
                             cik_map.setdefault(raw_t.replace("-", "."), cik10)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[WARN] SEC EDGAR company_tickers_exchange.json lookup failed: {exc}", file=sys.stderr)
 
         _SEC_CIK_CACHE = cik_map
+        if cik_map:
+            print(f"[INFO] Loaded official SEC EDGAR CIK table: {len(cik_map):,} ticker mappings.")
         return _SEC_CIK_CACHE
 
 
@@ -2126,26 +2171,15 @@ def fetch_sec_edgar_sic_industry(ticker: str, timeout: int = 15) -> Tuple[str, s
     respecting SEC Fair Access rate limit (<= ~7 req/s).
     Returns (sector, formatted_industry, sic_code).
     """
-    global _SEC_LAST_REQ_TS
     cik_map = _get_sec_cik_map()
     sym = ticker.strip().upper()
     cik10 = cik_map.get(sym) or cik_map.get(sym.replace("-", ".")) or cik_map.get(sym.replace(".", "-"))
     if not cik10:
         return "Unknown", "Unknown", None
 
-    # Thread-safe polite rate limiter (~7 req/s, well under SEC EDGAR's 10 req/s cap)
-    with _SEC_RATE_LOCK:
-        now = time.monotonic()
-        wait = 0.14 - (now - _SEC_LAST_REQ_TS)
-        if wait > 0:
-            time.sleep(wait)
-        _SEC_LAST_REQ_TS = time.monotonic()
-
     try:
         url = f"https://data.sec.gov/submissions/CIK{cik10}.json"
-        resp = requests.get(url, headers=_SEC_EDGAR_HEADERS, timeout=timeout)
-        resp.raise_for_status()
-        data = resp.json()
+        data = _sec_get_json(url, host="data.sec.gov", timeout=timeout)
         sic_code = str(data.get("sic") or "").strip()
         sic_desc = str(data.get("sicDescription") or "").strip()
         if not sic_code and not sic_desc:
@@ -2156,6 +2190,55 @@ def fetch_sec_edgar_sic_industry(ticker: str, timeout: int = 15) -> Tuple[str, s
     except Exception as exc:
         print(f"[WARN] SEC EDGAR SIC lookup failed for {ticker} (CIK {cik10}): {exc}", file=sys.stderr)
         return "Unknown", "Unknown", None
+
+
+def _get_nasdaq_industry_map(timeout: int = 25) -> Dict[str, Tuple[str, str]]:
+    """
+    Secondary free official exchange fallback: single bulk request to NASDAQ Stock Screener JSON
+    (covers NYSE/NASDAQ/AMEX stocks with Sector & Industry). Only loaded if a ticker remains
+    Unknown after Yahoo Finance and SEC EDGAR SIC lookup.
+    """
+    global _NASDAQ_INDUSTRY_CACHE
+    if _NASDAQ_INDUSTRY_CACHE is not None:
+        return _NASDAQ_INDUSTRY_CACHE
+
+    with _NASDAQ_INDUSTRY_LOCK:
+        if _NASDAQ_INDUSTRY_CACHE is not None:
+            return _NASDAQ_INDUSTRY_CACHE
+
+        mapping: Dict[str, Tuple[str, str]] = {}
+        try:
+            url = "https://api.nasdaq.com/api/screener/stocks?tableonly=true&limit=25000&download=true"
+            headers = {
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                ),
+                "Accept": "application/json, text/plain, */*",
+                "Origin": "https://www.nasdaq.com",
+                "Referer": "https://www.nasdaq.com/",
+            }
+            resp = requests.get(url, headers=headers, timeout=timeout)
+            resp.raise_for_status()
+            rows = (resp.json().get("data") or {}).get("rows") or []
+            for row in rows:
+                sym = str(row.get("symbol", "")).strip().upper()
+                sec = str(row.get("sector", "") or "").strip()
+                ind = str(row.get("industry", "") or "").strip()
+                if sym and (sec or ind):
+                    pair = (sec or "Unknown", ind or "Unknown")
+                    mapping[sym] = pair
+                    if "/" in sym:
+                        mapping[sym.replace("/", "-")] = pair
+                    if "." in sym:
+                        mapping[sym.replace(".", "-")] = pair
+            if mapping:
+                print(f"[INFO] Loaded NASDAQ Screener fallback table: {len(mapping):,} symbols.")
+        except Exception as exc:
+            print(f"[WARN] NASDAQ Screener industry fallback failed: {exc}", file=sys.stderr)
+
+        _NASDAQ_INDUSTRY_CACHE = mapping
+        return _NASDAQ_INDUSTRY_CACHE
 
 
 def _fetch_fundamentals_for_ticker(
@@ -2193,7 +2276,7 @@ def _fetch_fundamentals_for_ticker(
         if len(chosen.eps_yoy_quarters) < 3 and finnhub_api_key:
             chosen = merge_fundamentals(chosen, fetch_fundamentals_finnhub(ticker, finnhub_api_key))
 
-    # Official free SEC EDGAR SIC fallback whenever Yahoo Finance throttles sector/industry
+    # Primary official free fallback: SEC EDGAR CIK + SIC lookup whenever Yahoo Finance throttles sector/industry
     if chosen.sector == "Unknown" or chosen.industry == "Unknown":
         sec_sector, sec_industry, _sic = fetch_sec_edgar_sic_industry(ticker)
         filled = False
@@ -2205,6 +2288,23 @@ def _fetch_fundamentals_for_ticker(
             filled = True
         if filled and "sec_edgar" not in chosen.provider_used:
             chosen.provider_used = f"{chosen.provider_used}+sec_edgar"
+
+    # Secondary official exchange fallback: NASDAQ Screener bulk JSON (covers non-EDGAR ADRs or EDGAR outage)
+    if chosen.sector == "Unknown" or chosen.industry == "Unknown":
+        nq_map = _get_nasdaq_industry_map()
+        sym = ticker.strip().upper()
+        nq_pair = nq_map.get(sym) or nq_map.get(sym.replace("-", ".")) or nq_map.get(sym.replace(".", "-"))
+        if nq_pair:
+            nq_sec, nq_ind = nq_pair
+            filled_nq = False
+            if chosen.sector == "Unknown" and nq_sec != "Unknown":
+                chosen.sector = nq_sec
+                filled_nq = True
+            if chosen.industry == "Unknown" and nq_ind != "Unknown":
+                chosen.industry = nq_ind
+                filled_nq = True
+            if filled_nq and "nasdaq" not in chosen.provider_used:
+                chosen.provider_used = f"{chosen.provider_used}+nasdaq"
 
     return chosen
 
