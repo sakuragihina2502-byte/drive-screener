@@ -953,18 +953,46 @@ def _extract_latest_surprise_and_beats(eh: Any) -> Tuple[int, Optional[float]]:
     return beats, latest_surprise
 
 
-def fetch_fundamentals_yfinance(ticker: str) -> StockFundamentals:
+def _yf_call_with_retry(fn: Any, label: str = "yf", max_attempts: int = 3, base_delay: float = 1.2) -> Any:
+    """Call a yfinance property/method with exponential backoff + jitter on transient/429 errors."""
+    import random
+
+    last_exc: Optional[Exception] = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            last_exc = exc
+            msg = str(exc).lower()
+            is_rate_limit = any(k in msg for k in ("429", "too many", "rate limit", "ratelimit", "crumb", "unauthorized"))
+            if attempt >= max_attempts:
+                break
+            delay = base_delay * (2.2 ** (attempt - 1)) + random.uniform(0.15, 0.75)
+            if is_rate_limit:
+                delay = max(delay, 3.0 * attempt + random.uniform(0.3, 1.2))
+            time.sleep(delay)
+    if last_exc is not None:
+        msg = str(last_exc).lower()
+        if any(k in msg for k in ("429", "too many", "rate limit")):
+            print(f"[WARN] yfinance rate-limited ({label}): {last_exc}", file=sys.stderr)
+    return None
+
+
+def fetch_fundamentals_yfinance(ticker: str, pace_sleep: bool = True) -> StockFundamentals:
     """
     Pull sector, granular industry, multi-quarter income statement metrics (with EPS base-effect
     guardrail), recent earnings surprise %, and upcoming earnings date risk from Yahoo Finance.
+    Includes polite pacing and exponential backoff retries to reduce HTTP 429 throttling.
     """
+    import random
     import yfinance as yf  # type: ignore
 
+    if pace_sleep:
+        time.sleep(random.uniform(0.35, 0.75))
+
     tk = yf.Ticker(ticker)
-    try:
-        info = tk.info or {}
-    except Exception:
-        info = {}
+    info_raw = _yf_call_with_retry(lambda: tk.info or {}, label=f"{ticker}.info")
+    info = info_raw if isinstance(info_raw, dict) else {}
     sector = info.get("sector") or "Unknown"
     industry = info.get("industry") or "Unknown"
 
@@ -995,13 +1023,16 @@ def fetch_fundamentals_yfinance(ticker: str) -> StockFundamentals:
         provider_used="yfinance",
     )
 
-    q_inc = None
-    try:
-        q_inc = getattr(tk, "quarterly_income_stmt", None)
-        if q_inc is None or q_inc.empty:
-            q_inc = getattr(tk, "quarterly_financials", None)
-    except Exception:
-        q_inc = None
+    q_inc = _yf_call_with_retry(
+        lambda: getattr(tk, "quarterly_income_stmt", None),
+        label=f"{ticker}.q_inc",
+    )
+    if q_inc is None or getattr(q_inc, "empty", True):
+        q_inc = _yf_call_with_retry(
+            lambda: getattr(tk, "quarterly_financials", None),
+            label=f"{ticker}.q_fin",
+            max_attempts=2,
+        )
 
     if q_inc is not None and not q_inc.empty:
         rev_series = _extract_row_series(q_inc, ["Total Revenue", "Operating Revenue", "Revenue"])
@@ -1042,13 +1073,17 @@ def fetch_fundamentals_yfinance(ticker: str) -> StockFundamentals:
             except (ValueError, TypeError):
                 pass
 
-    try:
-        eh = getattr(tk, "earnings_history", None)
-        beats, latest_surprise = _extract_latest_surprise_and_beats(eh)
-        fund.recent_eps_beats = beats
-        fund.latest_eps_surprise_pct = latest_surprise
-    except Exception:
-        pass
+    eh = _yf_call_with_retry(
+        lambda: getattr(tk, "earnings_history", None),
+        label=f"{ticker}.earnings_history",
+    )
+    if eh is not None:
+        try:
+            beats, latest_surprise = _extract_latest_surprise_and_beats(eh)
+            fund.recent_eps_beats = beats
+            fund.latest_eps_surprise_pct = latest_surprise
+        except Exception:
+            pass
 
     return fund
 
@@ -3186,8 +3221,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--workers",
         type=int,
-        default=5,
-        help="Concurrent worker threads for Stage 2 fundamental fetching (default: 5).",
+        default=2,
+        help="Concurrent worker threads for Stage 2 fundamental fetching (default: 2, Yahoo-friendly).",
     )
     parser.add_argument(
         "--top",
