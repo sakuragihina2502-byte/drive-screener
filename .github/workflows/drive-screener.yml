@@ -146,7 +146,54 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      - name: Upload Screening Results Artifact
+      - name: Upload Stage 1 Screening Results Artifact
+        if: always() && hashFiles('drive_screening_results.csv') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: stage1-results-${{ github.run_number }}
+          path: |
+            drive_screening_results.csv
+            drive_all_us_technicals.csv
+            drive_etf_rs_rankings.csv
+            drive_rs_history.csv
+            report.txt
+            summary.md
+          retention-days: 7
+
+  enrich_snapshot:
+    name: Stage 2 Fresh-IP Earnings Enrichment & Publish Snapshot
+    needs: screen
+    if: >-
+      success() &&
+      (github.event_name == 'schedule' || ((inputs.mode || 'live') == 'live' && (inputs.universe || 'us_all') == 'us_all' && (inputs.tickers || '') == ''))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Download Stage 1 Artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: stage1-results-${{ github.run_number }}
+          path: .
+
+      - name: Enrich Beats / Surprise / Next Earnings on Fresh IP
+        run: python enrich_stage2_earnings.py --csv drive_screening_results.csv --workers 2
+
+      - name: Upload Final Enriched Artifact
         if: always() && hashFiles('drive_screening_results.csv') != ''
         uses: actions/upload-artifact@v4
         with:
@@ -161,10 +208,7 @@ jobs:
           retention-days: 30
 
       - name: Rebuild and Publish Web Snapshot
-        if: >-
-          success() &&
-          (github.event_name == 'schedule' || ((inputs.mode || 'live') == 'live' && (inputs.universe || 'us_all') == 'us_all' && (inputs.tickers || '') == '')) &&
-          hashFiles('drive_screening_results.csv') != ''
+        if: success() && hashFiles('drive_screening_results.csv') != ''
         run: |
           python build_web_snapshot.py \
             --input-dir . \
