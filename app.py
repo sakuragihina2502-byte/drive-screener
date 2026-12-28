@@ -165,7 +165,7 @@ class ScreenRequest(BaseModel):
     min_price: float = Field(default=5.0, ge=0.0, le=10000.0)
     min_dollar_vol: float = Field(default=5_000_000.0, ge=0.0, le=1e12)
     max_fundamentals: int = Field(default=60, ge=5, le=120)
-    fundamentals_provider: str = Field(default="auto", description="auto | yfinance | yahooquery")
+    fundamentals_provider: str = Field(default="auto", description="auto | fmp | yfinance | yahooquery")
 
 
 def _parse_custom_tickers(raw: str) -> List[str]:
@@ -634,6 +634,7 @@ def health() -> Dict[str, Any]:
         "snapshot_ready": SNAPSHOT_PATH.exists(),
         "snapshot_source": _SNAPSHOT_SOURCE,
         "snapshot_age_sec": age_sec,
+        "fmp_configured": bool(os.environ.get("FMP_API_KEY")),
         "active_job_id": _ACTIVE_JOB_ID,
     }
 

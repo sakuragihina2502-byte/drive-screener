@@ -43,7 +43,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -1265,6 +1265,187 @@ def fetch_fundamentals_finnhub(
         return None
 
 
+def _fmp_get_json(path: str, params: Dict[str, Any], api_key: str, timeout: float = 12.0) -> Any:
+    """Perform a GET request against FinancialModelingPrep stable API."""
+    import urllib.parse
+    import urllib.request
+
+    q = {k: v for k, v in params.items() if v is not None}
+    q["apikey"] = api_key
+    url = f"https://financialmodelingprep.com/stable/{path}?{urllib.parse.urlencode(q)}"
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "DRIVE-Momentum-Screener/2.3",
+            "Accept": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read()
+    return json.loads(raw.decode("utf-8"))
+
+
+def parse_fmp_fundamentals(
+    ticker: str,
+    income_rows: Optional[List[Dict[str, Any]]] = None,
+    earnings_rows: Optional[List[Dict[str, Any]]] = None,
+    profile_rows: Optional[List[Dict[str, Any]]] = None,
+    today: Optional[date] = None,
+) -> StockFundamentals:
+    """Parse raw FinancialModelingPrep /stable/ JSON arrays into StockFundamentals."""
+    ref_today = today or datetime.now(timezone.utc).date()
+
+    # 1. Profile (sector / industry hint for MSCI GICS crosswalk)
+    sector = "Unknown"
+    industry = "Unknown"
+    if isinstance(profile_rows, list) and profile_rows and isinstance(profile_rows[0], dict):
+        p0 = profile_rows[0]
+        if p0.get("sector"):
+            sector = str(p0["sector"]).strip()
+        if p0.get("industry"):
+            industry = str(p0["industry"]).strip()
+
+    # 2. Quarterly income statement -> EPS YoY, Sales YoY, Net Margin %, turnaround
+    eps_series: List[Tuple[str, float]] = []
+    rev_series: List[Tuple[str, float]] = []
+    margins: List[Tuple[str, float]] = []
+    if isinstance(income_rows, list):
+        for row in income_rows:
+            if not isinstance(row, dict):
+                continue
+            d = str(row.get("date", ""))[:10]
+            if not d:
+                continue
+            eps_val = row.get("epsDiluted")
+            if eps_val is None:
+                eps_val = row.get("eps")
+            if eps_val is not None:
+                try:
+                    eps_series.append((d, float(eps_val)))
+                except (TypeError, ValueError):
+                    pass
+            rev_val = row.get("revenue")
+            ni_val = row.get("netIncome")
+            if rev_val is not None:
+                try:
+                    rev_f = float(rev_val)
+                    rev_series.append((d, rev_f))
+                    if ni_val is not None and rev_f > 0:
+                        margins.append((d, round((float(ni_val) / rev_f) * 100.0, 1)))
+                except (TypeError, ValueError):
+                    pass
+
+    margins.sort(key=lambda x: x[0])
+    _, eps_yoy = compute_yoy_growth_series(eps_series, max_quarters=4)
+    lbls, rev_yoy = compute_yoy_growth_series(rev_series, max_quarters=4)
+
+    # Detect turnaround / low-base EPS distortion on latest comparable pair
+    eps_turnaround = False
+    eps_low_base_skipped = False
+    eps_sorted = sorted(eps_series, key=lambda x: x[0])
+    if len(eps_sorted) >= 5:
+        latest_eps = eps_sorted[-1][1]
+        yoy_eps = eps_sorted[-5][1]
+        if yoy_eps <= 0 < latest_eps:
+            eps_turnaround = True
+        elif 0 < yoy_eps < 0.10 and latest_eps > yoy_eps:
+            eps_low_base_skipped = True
+
+    # 3. Earnings history -> Beats (last 4), latest surprise %, next earnings date
+    beats = 0
+    latest_surprise_pct: Optional[float] = None
+    days_to_earnings: Optional[int] = None
+    if isinstance(earnings_rows, list):
+        past_reported: List[Tuple[str, float, Optional[float]]] = []
+        future_dates: List[date] = []
+        for row in earnings_rows:
+            if not isinstance(row, dict):
+                continue
+            d_str = str(row.get("date", ""))[:10]
+            if not d_str:
+                continue
+            try:
+                d_obj = date.fromisoformat(d_str)
+            except ValueError:
+                continue
+            act = row.get("epsActual")
+            est = row.get("epsEstimated")
+            if act is None:
+                if d_obj >= ref_today:
+                    future_dates.append(d_obj)
+                continue
+            try:
+                act_f = float(act)
+                est_f = float(est) if est is not None else None
+                past_reported.append((d_str, act_f, est_f))
+            except (TypeError, ValueError):
+                continue
+
+        if future_dates:
+            days_to_earnings = (min(future_dates) - ref_today).days
+
+        past_reported.sort(key=lambda x: x[0], reverse=True)
+        for idx, (_, act_f, est_f) in enumerate(past_reported[:4]):
+            if est_f is not None:
+                if act_f > est_f:
+                    beats += 1
+                if idx == 0 and abs(est_f) > 1e-6:
+                    latest_surprise_pct = round(((act_f - est_f) / abs(est_f)) * 100.0, 1)
+
+    return StockFundamentals(
+        ticker=ticker,
+        sector=sector,
+        industry=industry,
+        eps_yoy_quarters=eps_yoy,
+        sales_yoy_quarters=rev_yoy,
+        margin_quarters=[m[1] for m in margins[-4:]],
+        quarter_labels=lbls,
+        recent_eps_beats=beats,
+        latest_eps_surprise_pct=latest_surprise_pct,
+        eps_turnaround=eps_turnaround,
+        eps_low_base_skipped=eps_low_base_skipped,
+        days_to_earnings=days_to_earnings,
+        earnings_soon=(days_to_earnings is not None and 0 <= days_to_earnings <= 14),
+        provider_used="fmp",
+    )
+
+
+def fetch_fundamentals_fmp(
+    ticker: str,
+    api_key: str,
+) -> Optional[StockFundamentals]:
+    """Pull multi-quarter EPS/sales YoY, margins, surprises, and next earnings date from FMP /stable/ API."""
+    if not api_key:
+        return None
+    sym = ticker.strip().upper().replace(".", "-")
+    try:
+        income_rows = _fmp_get_json("income-statement", {"symbol": sym, "period": "quarter", "limit": 10}, api_key)
+    except Exception as exc:
+        print(f"[WARN] FMP income-statement failed for {ticker}: {exc}", file=sys.stderr)
+        income_rows = None
+
+    try:
+        earnings_rows = _fmp_get_json("earnings", {"symbol": sym, "limit": 12}, api_key)
+    except Exception as exc:
+        print(f"[WARN] FMP earnings failed for {ticker}: {exc}", file=sys.stderr)
+        earnings_rows = None
+
+    try:
+        profile_rows = _fmp_get_json("profile", {"symbol": sym}, api_key)
+    except Exception as exc:
+        print(f"[WARN] FMP profile failed for {ticker}: {exc}", file=sys.stderr)
+        profile_rows = None
+
+    if not income_rows and not earnings_rows and not profile_rows:
+        return None
+    return parse_fmp_fundamentals(
+        ticker=ticker,
+        income_rows=income_rows if isinstance(income_rows, list) else None,
+        earnings_rows=earnings_rows if isinstance(earnings_rows, list) else None,
+        profile_rows=profile_rows if isinstance(profile_rows, list) else None,
+    )
+
+
 def merge_fundamentals(
     base: StockFundamentals,
     richer: Optional[StockFundamentals],
@@ -1922,35 +2103,63 @@ def _fetch_fundamentals_for_ticker(
     provider: str = "auto",
     av_api_key: Optional[str] = None,
     finnhub_api_key: Optional[str] = None,
+    fmp_api_key: Optional[str] = None,
 ) -> StockFundamentals:
     """Fetch and merge fundamentals for a single ticker, normalized to official MSCI GICS®."""
-    base_fund = fetch_fundamentals_yfinance(ticker)
+    eff_fmp_key = fmp_api_key or os.environ.get("FMP_API_KEY")
 
-    if provider == "yfinance":
-        chosen = base_fund
-    elif provider == "yahooquery":
-        chosen = merge_fundamentals(base_fund, fetch_fundamentals_yahooquery(ticker))
-    elif provider == "alpha_vantage":
-        if not av_api_key:
-            raise RuntimeError("--fundamentals-provider alpha_vantage requires --av-key or ALPHAVANTAGE_API_KEY.")
-        chosen = merge_fundamentals(base_fund, fetch_fundamentals_alpha_vantage(ticker, av_api_key))
-    elif provider == "finnhub":
-        if not finnhub_api_key:
-            raise RuntimeError("--fundamentals-provider finnhub requires --finnhub-key or FINNHUB_API_KEY.")
-        chosen = merge_fundamentals(base_fund, fetch_fundamentals_finnhub(ticker, finnhub_api_key))
+    if provider == "fmp":
+        if not eff_fmp_key:
+            raise RuntimeError("--fundamentals-provider fmp requires --fmp-key or FMP_API_KEY.")
+        fmp_fund = fetch_fundamentals_fmp(ticker, eff_fmp_key)
+        if fmp_fund is not None:
+            chosen = fmp_fund
+        else:
+            chosen = fetch_fundamentals_yfinance(ticker)
+    elif provider == "auto" and eff_fmp_key:
+        # Prefer FinancialModelingPrep when key is configured to avoid Yahoo throttling
+        fmp_fund = fetch_fundamentals_fmp(ticker, eff_fmp_key)
+        if fmp_fund is not None:
+            chosen = fmp_fund
+            if len(chosen.eps_yoy_quarters) < 3 or chosen.sector == "Unknown" or chosen.industry == "Unknown":
+                chosen = merge_fundamentals(fetch_fundamentals_yfinance(ticker), chosen)
+        else:
+            base_fund = fetch_fundamentals_yfinance(ticker)
+            chosen = base_fund
+            if (
+                len(chosen.eps_yoy_quarters) < 3
+                or chosen.sector == "Unknown"
+                or chosen.industry == "Unknown"
+                or chosen.recent_eps_beats == 0
+            ):
+                chosen = merge_fundamentals(chosen, fetch_fundamentals_yahooquery(ticker))
     else:
-        chosen = base_fund
-        if (
-            len(chosen.eps_yoy_quarters) < 3
-            or chosen.sector == "Unknown"
-            or chosen.industry == "Unknown"
-            or chosen.recent_eps_beats == 0
-        ):
-            chosen = merge_fundamentals(chosen, fetch_fundamentals_yahooquery(ticker))
-        if len(chosen.eps_yoy_quarters) < 3 and av_api_key:
-            chosen = merge_fundamentals(chosen, fetch_fundamentals_alpha_vantage(ticker, av_api_key))
-        if len(chosen.eps_yoy_quarters) < 3 and finnhub_api_key:
-            chosen = merge_fundamentals(chosen, fetch_fundamentals_finnhub(ticker, finnhub_api_key))
+        base_fund = fetch_fundamentals_yfinance(ticker)
+        if provider == "yfinance":
+            chosen = base_fund
+        elif provider == "yahooquery":
+            chosen = merge_fundamentals(base_fund, fetch_fundamentals_yahooquery(ticker))
+        elif provider == "alpha_vantage":
+            if not av_api_key:
+                raise RuntimeError("--fundamentals-provider alpha_vantage requires --av-key or ALPHAVANTAGE_API_KEY.")
+            chosen = merge_fundamentals(base_fund, fetch_fundamentals_alpha_vantage(ticker, av_api_key))
+        elif provider == "finnhub":
+            if not finnhub_api_key:
+                raise RuntimeError("--fundamentals-provider finnhub requires --finnhub-key or FINNHUB_API_KEY.")
+            chosen = merge_fundamentals(base_fund, fetch_fundamentals_finnhub(ticker, finnhub_api_key))
+        else:
+            chosen = base_fund
+            if (
+                len(chosen.eps_yoy_quarters) < 3
+                or chosen.sector == "Unknown"
+                or chosen.industry == "Unknown"
+                or chosen.recent_eps_beats == 0
+            ):
+                chosen = merge_fundamentals(chosen, fetch_fundamentals_yahooquery(ticker))
+            if len(chosen.eps_yoy_quarters) < 3 and av_api_key:
+                chosen = merge_fundamentals(chosen, fetch_fundamentals_alpha_vantage(ticker, av_api_key))
+            if len(chosen.eps_yoy_quarters) < 3 and finnhub_api_key:
+                chosen = merge_fundamentals(chosen, fetch_fundamentals_finnhub(ticker, finnhub_api_key))
 
     # Official MSCI GICS® 4-tier classification (11 Sectors / 25 Industry Groups / 163 Sub-Industries)
     # Priority: S&P Composite 1500 GICS -> Yahoo crosswalk -> NASDAQ official bulk screener crosswalk
@@ -2041,6 +2250,7 @@ def run_two_stage_live_screener(
     provider: str = "auto",
     av_api_key: Optional[str] = None,
     finnhub_api_key: Optional[str] = None,
+    fmp_api_key: Optional[str] = None,
     batch_size: int = 200,
     min_price: float = 5.0,
     min_dollar_vol: float = 5_000_000.0,
@@ -2218,6 +2428,7 @@ def run_two_stage_live_screener(
                 provider,
                 av_api_key,
                 finnhub_api_key,
+                fmp_api_key,
             ): t
             for t in finalist_tickers
         }
@@ -2972,9 +3183,15 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--fundamentals-provider",
-        choices=["auto", "yfinance", "yahooquery", "alpha_vantage", "finnhub"],
+        choices=["auto", "fmp", "yfinance", "yahooquery", "alpha_vantage", "finnhub"],
         default="auto",
-        help="Free provider for multi-quarter EPS/revenue history (default: auto).",
+        help="Provider for multi-quarter EPS/revenue history (default: auto; prefers FMP if FMP_API_KEY is set).",
+    )
+    parser.add_argument(
+        "--fmp-key",
+        type=str,
+        default=os.environ.get("FMP_API_KEY"),
+        help="Optional FinancialModelingPrep API key (or set FMP_API_KEY).",
     )
     parser.add_argument(
         "--av-key",
@@ -3069,6 +3286,7 @@ def main() -> None:
         provider=args.fundamentals_provider,
         av_api_key=args.av_key,
         finnhub_api_key=args.finnhub_key,
+        fmp_api_key=args.fmp_key,
         batch_size=args.batch_size,
         min_price=min_price,
         min_dollar_vol=min_dollar_vol,

@@ -49,6 +49,7 @@ on:
         default: auto
         options:
           - auto
+          - fmp
           - yfinance
           - yahooquery
   schedule:
@@ -93,6 +94,7 @@ jobs:
           MAX_FUNDAMENTALS: ${{ inputs.max_fundamentals || '120' }}
           RS_HISTORY_DAYS: ${{ inputs.rs_history_days || '60' }}
           PROVIDER: ${{ inputs.fundamentals_provider || 'auto' }}
+          FMP_API_KEY: ${{ secrets.FMP_API_KEY }}
         run: |
           set -o pipefail
           if [ "$RUN_MODE" = "demo" ]; then
