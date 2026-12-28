@@ -143,12 +143,120 @@
       $("d-breadth-meta").textContent = "全美股內部廣度僅在全市場模式顯示";
     }
 
+    // External breadth reference (thetrading.tools)
+    renderExternalBreadth(b && b.external ? b.external : null);
+
     // Funnel card
     $("d-asof-date").textContent = m.as_of_date || "--";
     $("f-inst").textContent = (f.inst_stocks ?? 0).toLocaleString();
     $("f-s2").textContent = (f.stage2_pass ?? 0).toLocaleString();
     $("f-vcp").textContent = (f.vcp_tight ?? 0).toLocaleString();
     $("f-etf").textContent = (f.etfs_eligible ?? 0).toLocaleString();
+  }
+
+  function fmtPp(val) {
+    if (val === null || val === undefined || Number.isNaN(Number(val))) return "--";
+    const n = Number(val);
+    return `${n > 0 ? "+" : ""}${n.toFixed(1)}pp`;
+  }
+
+  function renderExternalBreadth(ext) {
+    const panel = $("ext-breadth-panel");
+    if (!panel) return;
+    if (!ext || (!ext.ma_breadth && !ext.market_breadth)) {
+      panel.classList.add("hidden");
+      return;
+    }
+    panel.classList.remove("hidden");
+    $("ext-breadth-asof").textContent = ext.as_of ? `資料日期 ${ext.as_of}` : "最新收盤";
+
+    const ma = ext.ma_breadth;
+    const maAll = ma && ma.all_us ? ma.all_us : null;
+    const maBadge = $("ext-ma-badge");
+    if (maAll) {
+      $("ext-ma-10").textContent = maAll.pct_above_10d != null ? `${maAll.pct_above_10d.toFixed(1)}%` : "--";
+      $("ext-ma-50").textContent = maAll.pct_above_50d != null ? `${maAll.pct_above_50d.toFixed(1)}%` : "--";
+      $("ext-ma-100").textContent = maAll.pct_above_100d != null ? `${maAll.pct_above_100d.toFixed(1)}%` : "--";
+      $("ext-ma-200").textContent = maAll.pct_above_200d != null ? `${maAll.pct_above_200d.toFixed(1)}%` : "--";
+      $("ext-ma-ratio").textContent = maAll.ratio_50_200 != null ? `${maAll.ratio_50_200.toFixed(2)}` : "--";
+      $("ext-ma-count").textContent = maAll.market_stocks ? `n=${Number(maAll.market_stocks).toLocaleString()}` : "";
+
+      const setChg = (id, v) => {
+        const el = $(id);
+        el.textContent = v != null ? `${fmtPp(v)} / 5d` : "--";
+        el.className = `ext-metric-sub mono ${v > 0 ? "delta-pos" : v < 0 ? "delta-neg" : ""}`;
+      };
+      setChg("ext-ma-10-chg", maAll.chg_5d_10d);
+      setChg("ext-ma-50-chg", maAll.chg_5d_50d);
+      setChg("ext-ma-100-chg", maAll.chg_5d_100d);
+      setChg("ext-ma-200-chg", maAll.chg_5d_200d);
+
+      const tone = maAll.tone || "UNKNOWN";
+      maBadge.textContent = tone;
+      maBadge.className = `status-tag ${
+        tone === "STRONG" || tone === "HEALTHY" ? "tag-bull" : tone === "WEAK" ? "tag-warn" : "tag-bear"
+      }`;
+    }
+
+    const mb = ext.market_breadth;
+    const mbAll = mb && mb.all_us ? mb.all_us : null;
+    const mbBadge = $("ext-mb-badge");
+    const mbBar = $("ext-mb-bar");
+    if (mbAll && mbAll.pct_5y != null) {
+      const p5 = Number(mbAll.pct_5y);
+      $("ext-mb-5y").textContent = `${p5.toFixed(1)}th`;
+      const chg = mbAll.chg_5d;
+      const chgEl = $("ext-mb-chg");
+      if (chg != null) {
+        const arrow = chg > 0 ? "▲" : chg < 0 ? "▼" : "—";
+        chgEl.textContent = `${arrow} ${chg > 0 ? "+" : ""}${chg.toFixed(1)} / 5d`;
+        chgEl.className = `ext-mb-chg mono ${chg > 0 ? "delta-pos" : chg < 0 ? "delta-neg" : ""}`;
+      } else {
+        chgEl.textContent = "";
+      }
+      mbBar.style.width = `${Math.max(0, Math.min(100, p5))}%`;
+      mbBar.className = `breadth-bar-fill ${p5 < 35 ? "bear" : p5 >= 60 ? "" : "warn"}`;
+
+      const tone = mbAll.tone || "MIDDLING";
+      mbBadge.textContent = tone;
+      mbBadge.className = `status-tag ${
+        p5 >= 65 ? "tag-bull" : p5 >= 40 ? "tag-warn" : "tag-bear"
+      }`;
+
+      const labelMap = {
+        osc: "McClellan",
+        nhnl: "10d NH-NL",
+        bpi: "BPI",
+        up: "上漲股",
+        ew3m: "等權/市值 3M",
+      };
+      const chips = (mb.sub_indicators || [])
+        .filter((s) => labelMap[s.key])
+        .map(
+          (s) =>
+            `<span class="ext-sub-chip" title="${escapeHtml(s.name || "")}">${labelMap[s.key]} <strong class="mono">${escapeHtml(
+              s.display || "--"
+            )}</strong></span>`
+        )
+        .join("");
+      $("ext-mb-subs").innerHTML = chips;
+    }
+
+    const uniRow = $("ext-universe-row");
+    const maUnis = (ma && ma.universes) || [];
+    const mbMap = {};
+    ((mb && mb.universes) || []).forEach((u) => {
+      mbMap[u.key] = u;
+    });
+    uniRow.innerHTML = maUnis
+      .map((u) => {
+        const comp = mbMap[u.key];
+        const compStr = comp && comp.pct_5y != null ? ` · 市寬 ${comp.pct_5y.toFixed(0)}th` : "";
+        return `<span class="ext-uni-pill"><span class="ext-uni-name">${escapeHtml(u.label)}</span><span class="mono">50MA ${
+          u.pct_50d != null ? u.pct_50d.toFixed(1) + "%" : "--"
+        } / 200MA ${u.pct_200d != null ? u.pct_200d.toFixed(1) + "%" : "--"}${compStr}</span></span>`;
+      })
+      .join("");
   }
 
   // --------------------------------------------------------------------------
@@ -681,8 +789,22 @@
       const data = await resp.json();
       state.snapshotData = data;
       applyDataset(data, null);
+      refreshExternalBreadth();
     } catch (err) {
       $("dataset-subtitle").textContent = `無法載入全美股快照：${err.message}`;
+    }
+  }
+
+  async function refreshExternalBreadth() {
+    try {
+      const resp = await fetch("/api/breadth");
+      if (!resp.ok) return;
+      const ext = await resp.json();
+      if (ext && (ext.ma_breadth || ext.market_breadth)) {
+        renderExternalBreadth(ext);
+      }
+    } catch (_) {
+      // Keep snapshot fallback quietly if external refresh fails
     }
   }
 

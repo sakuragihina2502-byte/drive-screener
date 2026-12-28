@@ -2149,6 +2149,13 @@ def run_two_stage_live_screener(
     bluedot_count = sum(1 for r in stock_pool_rows if r.get("rs_new_high_before_price"))
     etf_uptrend_rs80_count = sum(1 for r in etf_pool_rows if r["uptrend_template_pass"] and r["rs_pass"])
     breadth = _compute_internal_breadth(stock_pool_rows)
+    try:
+        from external_breadth import fetch_thetrading_tools_breadth
+        ext_breadth = fetch_thetrading_tools_breadth()
+        if ext_breadth:
+            breadth["external"] = ext_breadth
+    except Exception:
+        pass
 
     stats: Dict[str, Any] = {
         "universe_label": universe_label,
@@ -2417,6 +2424,13 @@ def print_report(
                 f">200MA={br['pct_above_200ma']}% | Stage2={br['pct_stage2_pass']}% | "
                 f"52W NH/NL={br['new_highs_52w']}/{br['new_lows_52w']} (Net {br['net_new_highs']:+d}, H/L={br['high_low_pct']}%)"
             )
+            try:
+                from external_breadth import format_external_breadth_line
+                ext_line = format_external_breadth_line(br.get("external"))
+                if ext_line:
+                    print(f"    Ref Breadth : {ext_line}")
+            except Exception:
+                pass
     print("-" * 78)
 
     if universe_stats:
@@ -2739,6 +2753,13 @@ def export_markdown_summary(
             lines.append(
                 f"- **Full-Market Internal Breadth**: `>50MA`: `{br['pct_above_50ma']}%` ({br['breadth_tone']}) | `>200MA`: `{br['pct_above_200ma']}%` | `Stage 2 Pass`: `{br['pct_stage2_pass']}%` | `52W NH/NL`: `{br['new_highs_52w']}/{br['new_lows_52w']}` (Net `{br['net_new_highs']:+d}`, H/L `{br['high_low_pct']}%`)"
             )
+            try:
+                from external_breadth import format_external_breadth_line
+                ext_line = format_external_breadth_line(br.get("external"))
+                if ext_line:
+                    lines.append(f"- **External Breadth Reference**: {ext_line}")
+            except Exception:
+                pass
         lines.extend([
             "",
             "### Screening Funnel & Signal Counts",

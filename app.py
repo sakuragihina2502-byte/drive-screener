@@ -168,6 +168,15 @@ def _serialize_market(market: Any, stats: Dict[str, Any]) -> Dict[str, Any]:
             "net_new_highs": int(breadth.get("net_new_highs", 0)),
             "hl_ratio_pct": _safe_num(breadth.get("high_low_pct") or breadth.get("hl_ratio_pct"), 1),
         }
+        ext = breadth.get("external")
+        if ext is None:
+            try:
+                from external_breadth import fetch_thetrading_tools_breadth
+                ext = fetch_thetrading_tools_breadth()
+            except Exception:
+                ext = None
+        if isinstance(ext, dict):
+            breadth_dict["external"] = ext
 
     return {
         "benchmark": market.benchmark,
@@ -583,6 +592,18 @@ def get_snapshot() -> JSONResponse:
         return JSONResponse(content=data)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.get("/api/breadth")
+def get_external_breadth(refresh: bool = False) -> JSONResponse:
+    try:
+        from external_breadth import fetch_thetrading_tools_breadth
+        data = fetch_thetrading_tools_breadth(force_refresh=refresh)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to fetch external breadth: {exc}") from exc
+    if not data:
+        raise HTTPException(status_code=502, detail="External breadth source unavailable.")
+    return JSONResponse(content=data)
 
 
 @app.post("/api/screen")

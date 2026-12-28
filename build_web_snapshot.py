@@ -434,6 +434,16 @@ def build_snapshot(input_dir: Path, output_path: Path, run_label: str = "Full US
     for t, dt_map in by_ticker_date.items():
         rs_series[t] = [dt_map.get(d) for d in dates_sorted]
 
+    try:
+        from external_breadth import fetch_thetrading_tools_breadth
+        ext_breadth = fetch_thetrading_tools_breadth()
+        if ext_breadth:
+            if not isinstance(parsed_meta["market"].get("breadth"), dict):
+                parsed_meta["market"]["breadth"] = {}
+            parsed_meta["market"]["breadth"]["external"] = ext_breadth
+    except Exception:
+        pass
+
     snapshot = {
         "meta": {
             "mode": "snapshot",

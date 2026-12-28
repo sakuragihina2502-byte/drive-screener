@@ -176,6 +176,76 @@
       </div>
     </section>
 
+    <!-- External Full-Market Breadth Reference (thetrading.tools) -->
+    <section class="ext-breadth-panel" id="ext-breadth-panel" aria-label="thetrading.tools 全美股內部廣度參考">
+      <div class="ext-breadth-head">
+        <div class="ext-breadth-title-group">
+          <span class="regime-kicker">外部市寬參考 · <span class="mono">thetrading.tools</span></span>
+          <span class="mono muted-text ext-asof" id="ext-breadth-asof">--</span>
+        </div>
+        <div class="ext-breadth-links">
+          <a href="https://www.thetrading.tools/stocks-above-moving-average" target="_blank" rel="noopener noreferrer" class="ext-link">站上均線 (50d / 200d) ↗</a>
+          <a href="https://www.thetrading.tools/market-breadth" target="_blank" rel="noopener noreferrer" class="ext-link">Market Breadth 市寬 ↗</a>
+        </div>
+      </div>
+
+      <div class="ext-breadth-grid">
+        <div class="ext-block">
+          <div class="ext-block-top">
+            <span class="ext-block-title">全美股站上均線比例（All US）</span>
+            <span class="status-tag tag-neutral" id="ext-ma-badge">--</span>
+          </div>
+          <div class="ext-ma-metrics">
+            <div class="ext-metric">
+              <span class="ext-metric-lbl">&gt; 10MA</span>
+              <span class="ext-metric-val mono" id="ext-ma-10">--</span>
+              <span class="ext-metric-sub mono" id="ext-ma-10-chg">--</span>
+            </div>
+            <div class="ext-metric ext-metric-highlight">
+              <span class="ext-metric-lbl">&gt; 50MA</span>
+              <span class="ext-metric-val mono" id="ext-ma-50">--</span>
+              <span class="ext-metric-sub mono" id="ext-ma-50-chg">--</span>
+            </div>
+            <div class="ext-metric">
+              <span class="ext-metric-lbl">&gt; 100MA</span>
+              <span class="ext-metric-val mono" id="ext-ma-100">--</span>
+              <span class="ext-metric-sub mono" id="ext-ma-100-chg">--</span>
+            </div>
+            <div class="ext-metric ext-metric-highlight">
+              <span class="ext-metric-lbl">&gt; 200MA</span>
+              <span class="ext-metric-val mono" id="ext-ma-200">--</span>
+              <span class="ext-metric-sub mono" id="ext-ma-200-chg">--</span>
+            </div>
+            <div class="ext-metric">
+              <span class="ext-metric-lbl">50d ÷ 200d</span>
+              <span class="ext-metric-val mono" id="ext-ma-ratio">--</span>
+              <span class="ext-metric-sub mono" id="ext-ma-count">--</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="ext-block">
+          <div class="ext-block-top">
+            <span class="ext-block-title">Market Breadth 綜合市寬（14 指標 · 5Y）</span>
+            <span class="status-tag tag-neutral" id="ext-mb-badge">--</span>
+          </div>
+          <div class="ext-mb-row">
+            <div class="ext-mb-main">
+              <span class="ext-mb-score mono" id="ext-mb-5y">--</span>
+              <span class="ext-mb-unit">5Y 百分位</span>
+              <span class="ext-mb-chg mono" id="ext-mb-chg">--</span>
+            </div>
+            <div class="ext-sub-chips" id="ext-mb-subs"></div>
+          </div>
+          <div class="breadth-bar-track" aria-hidden="true">
+            <div class="breadth-bar-fill" id="ext-mb-bar" style="width: 0%"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="ext-universe-row" id="ext-universe-row"></div>
+    </section>
+
     <!-- Primary Tabs -->
     <nav class="tabs-bar" role="tablist" aria-label="選股檢視分頁">
       <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="stocks" id="tab-stocks">
