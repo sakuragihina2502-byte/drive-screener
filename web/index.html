@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DRIVE Momentum Screener v2 — 全美股五維動能與 Rank-of-Ranks RS 選股系統</title>
+  <meta name="description" content="DRIVE 五維動能選股系統：結合大盤擇時、Rank-of-Ranks 60日滾動 RS、SEC EDGAR 細分產業群組、VCP/MVP 量價收斂與基本面加速分析。" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <!-- Top Bar -->
+  <header class="topbar" id="topbar">
+    <div class="topbar-inner">
+      <div class="brand-group">
+        <div class="brand-mark" aria-hidden="true">D</div>
+        <div>
+          <h1 class="brand-title">DRIVE Screener <span class="brand-ver">v2</span></h1>
+          <p class="brand-sub" id="dataset-subtitle">載入全美股資料中…</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button type="button" class="btn btn-primary" id="btn-toggle-scan">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg>
+          即時自訂掃描
+        </button>
+        <button type="button" class="btn btn-secondary hidden" id="btn-back-snapshot">
+          回到全美股快照
+        </button>
+        <button type="button" class="btn btn-secondary" id="btn-export-csv">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+          匯出 CSV
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Collapsible Live Screening Workbench -->
+    <section class="scan-panel hidden" id="scan-panel" aria-label="即時線上選股設定">
+      <div class="scan-panel-header">
+        <div>
+          <h2 class="section-heading">即時雲端掃描工作台（Python LIVE Engine）</h2>
+          <p class="muted-text">透過 Cloud Run 後端即時下載 18 個月日線、計算 Rank-of-Ranks RS 與 SEC EDGAR 細分產業。</p>
+        </div>
+        <button type="button" class="icon-btn" id="btn-close-scan" aria-label="關閉掃描面板">&times;</button>
+      </div>
+
+      <form id="live-scan-form" class="scan-form">
+        <div class="scan-row">
+          <div class="field-group">
+            <label class="field-label">掃描模式</label>
+            <div class="segmented" id="mode-selector" role="radiogroup" aria-label="掃描模式">
+              <button type="button" class="seg-btn active" data-mode="custom">自訂股票代號</button>
+              <button type="button" class="seg-btn" data-mode="default10">經典 10 檔</button>
+              <button type="button" class="seg-btn" data-mode="nasdaq100">Nasdaq 100</button>
+              <button type="button" class="seg-btn" data-mode="sp500">S&amp;P 500</button>
+              <button type="button" class="seg-btn" data-mode="demo">Demo 模擬</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="scan-row" id="custom-tickers-row">
+          <div class="field-group full-width">
+            <div class="label-between">
+              <label for="input-tickers" class="field-label">股票代號（以逗號或空白分隔，最多 300 檔）</label>
+              <div class="preset-chips">
+                <span class="preset-label">快速帶入：</span>
+                <button type="button" class="chip-link" data-tickers="KNSA,SHOP,TKO,DHT,QNST,RGR,RLAY,CMBT,EXPD,CLMB,RBRK,NET,S,FENC,RCEL">Run #9 強勢精選</button>
+                <button type="button" class="chip-link" data-tickers="NVDA,AVGO,MSFT,META,AMZN,GOOGL,AAPL,TSM,PLTR,CRWD,NET,PANW,SHOP,APP,ANET">AI 與雲端大型股</button>
+                <button type="button" class="chip-link" data-tickers="CIBR,WCLD,FBT,RSPH,BOAT,BUG,HACK,IBB,IGV,SPY,QQQ,XLY,XLP">強勢主題 ETF</button>
+              </div>
+            </div>
+            <textarea id="input-tickers" rows="2" class="text-input mono" placeholder="例如：KNSA, SHOP, NVDA, AVGO, DHT, RBRK, NET, S, FENC, CMBT">KNSA, SHOP, TKO, DHT, QNST, RGR, RLAY, CMBT, EXPD, RBRK, NET, NVDA</textarea>
+          </div>
+        </div>
+
+        <div class="scan-grid">
+          <div class="field-group">
+            <label for="input-benchmark" class="field-label">大盤基準指數</label>
+            <select id="input-benchmark" class="select-input">
+              <option value="SPY" selected>SPY (S&amp;P 500)</option>
+              <option value="QQQ">QQQ (Nasdaq 100)</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label for="input-min-price" class="field-label">最低股價門檻 (USD)</label>
+            <input type="number" id="input-min-price" class="text-input mono" value="5" min="0" step="1" />
+          </div>
+          <div class="field-group">
+            <label for="input-min-dvol" class="field-label">50 日均成交額門檻 ($M)</label>
+            <input type="number" id="input-min-dvol" class="text-input mono" value="5" min="0" step="1" />
+          </div>
+          <div class="field-group">
+            <label for="input-max-fund" class="field-label">基本面深評上限</label>
+            <input type="number" id="input-max-fund" class="text-input mono" value="50" min="5" max="120" step="5" />
+          </div>
+          <div class="field-group">
+            <label for="input-provider" class="field-label">基本面來源</label>
+            <select id="input-provider" class="select-input">
+              <option value="auto" selected>Auto (Yahoo + SEC EDGAR)</option>
+              <option value="yfinance">yfinance + SEC EDGAR</option>
+              <option value="yahooquery">yahooquery + SEC EDGAR</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="scan-footer">
+          <div id="scan-status-box" class="scan-status hidden" role="status" aria-live="polite">
+            <span class="spinner" id="scan-spinner"></span>
+            <span id="scan-status-text">準備執行…</span>
+          </div>
+          <div class="scan-submit-group">
+            <span class="muted-text" id="scan-eta-hint">自訂 10–30 檔約 8–18 秒；Nasdaq 100 約 30 秒</span>
+            <button type="submit" class="btn btn-primary" id="btn-run-scan">開始即時掃描</button>
+          </div>
+        </div>
+      </form>
+    </section>
+
+    <!-- Pillar D: Market Timing & Internal Breadth Strip -->
+    <section class="regime-strip" id="regime-strip" aria-label="Pillar D 大盤擇時與市場廣度">
+      <div class="regime-card" id="card-spy">
+        <div class="regime-card-top">
+          <span class="regime-kicker">PILLAR D · 主指數 <span class="mono" id="d-bench-sym">SPY</span></span>
+          <span class="status-tag" id="d-spy-badge">--</span>
+        </div>
+        <div class="regime-main-row">
+          <span class="regime-price mono" id="d-spy-close">--</span>
+          <span class="regime-sub mono" id="d-spy-ma">20MA --</span>
+        </div>
+        <div class="regime-meta" id="d-spy-meta">載入中…</div>
+      </div>
+
+      <div class="regime-card" id="card-qqq">
+        <div class="regime-card-top">
+          <span class="regime-kicker">雙指數確認 · <span class="mono">QQQ</span></span>
+          <span class="status-tag" id="d-qqq-badge">--</span>
+        </div>
+        <div class="regime-main-row">
+          <span class="regime-price mono" id="d-qqq-close">--</span>
+          <span class="regime-sub mono" id="d-qqq-dist">Dist --</span>
+        </div>
+        <div class="regime-meta" id="d-riskon-meta">XLY/XLP --</div>
+      </div>
+
+      <div class="regime-card" id="card-breadth">
+        <div class="regime-card-top">
+          <span class="regime-kicker">全美股內部廣度</span>
+          <span class="status-tag" id="d-breadth-badge">--</span>
+        </div>
+        <div class="regime-main-row">
+          <span class="regime-price mono" id="d-above50">--</span>
+          <span class="regime-sub">站上 50MA 比例</span>
+        </div>
+        <div class="breadth-bar-track" aria-hidden="true">
+          <div class="breadth-bar-fill" id="d-breadth-bar" style="width: 0%"></div>
+        </div>
+        <div class="regime-meta" id="d-breadth-meta">200MA -- · Stage 2 -- · NH/NL --</div>
+      </div>
+
+      <div class="regime-card" id="card-funnel">
+        <div class="regime-card-top">
+          <span class="regime-kicker">三池分群漏斗</span>
+          <span class="mono muted-text" id="d-asof-date">--</span>
+        </div>
+        <div class="funnel-mini-grid">
+          <div><span class="funnel-num mono" id="f-inst">--</span><span class="funnel-lbl">機構個股池</span></div>
+          <div><span class="funnel-num mono" id="f-s2">--</span><span class="funnel-lbl">Stage 2</span></div>
+          <div><span class="funnel-num mono" id="f-vcp">--</span><span class="funnel-lbl">VCP 收斂</span></div>
+          <div><span class="funnel-num mono" id="f-etf">--</span><span class="funnel-lbl">獨立 ETF 池</span></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Primary Tabs -->
+    <nav class="tabs-bar" role="tablist" aria-label="選股檢視分頁">
+      <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="stocks" id="tab-stocks">
+        候選個股 <span class="tab-count mono" id="count-stocks">0</span>
+      </button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="industries" id="tab-industries">
+        強勢產業 (SEC SIC) <span class="tab-count mono" id="count-industries">0</span>
+      </button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="etfs" id="tab-etfs">
+        ETF 榜單 &amp; 關聯推薦 <span class="tab-count mono" id="count-etfs">0</span>
+      </button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="stepdowns" id="tab-stepdowns">
+        RS 轉弱警示 <span class="tab-count mono" id="count-stepdowns">0</span>
+      </button>
+    </nav>
+
+    <!-- TAB 1: Stocks Leaderboard -->
+    <section class="tab-panel active" id="panel-stocks" role="tabpanel">
+      <div class="toolbar">
+        <div class="search-wrap">
+          <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+          <input type="search" id="stock-search" class="search-input" placeholder="搜尋代號、細分產業或板塊…" />
+        </div>
+
+        <select id="industry-filter" class="select-input compact-select" aria-label="依細分產業篩選">
+          <option value="">全部細分產業</option>
+        </select>
+
+        <div class="filter-chips" id="stock-filters">
+          <button type="button" class="filter-chip" data-filter="stage2">Stage 2 PASS</button>
+          <button type="button" class="filter-chip" data-filter="vcp">VCP Tight</button>
+          <button type="button" class="filter-chip" data-filter="bluedot">Blue Dot</button>
+          <button type="button" class="filter-chip" data-filter="mvp">Full MVP</button>
+          <button type="button" class="filter-chip" data-filter="ind1">產業 #1</button>
+          <button type="button" class="filter-chip" data-filter="lowext">低乖離 &le;4 ATR</button>
+        </div>
+
+        <button type="button" class="btn-text hidden" id="btn-reset-filters">清除篩選</button>
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table" id="stocks-table">
+          <thead>
+            <tr>
+              <th class="col-rank">#</th>
+              <th data-sort="ticker" class="sortable">代號 / 細分產業</th>
+              <th data-sort="drive_score" class="sortable num active-sort">DRIVE 分</th>
+              <th data-sort="close" class="sortable num">收盤價</th>
+              <th data-sort="avg_dollar_vol_50" class="sortable num">50d 成交額</th>
+              <th data-sort="rs_rating" class="sortable num">RS 12M / 6M / 3M</th>
+              <th data-sort="rs_delta_1m" class="sortable num">1M 變化</th>
+              <th data-sort="ext_from_50ma_atr" class="sortable num">50MA 乖離</th>
+              <th data-sort="up_down_vol_ratio_50" class="sortable num">量比</th>
+              <th data-sort="latest_eps_yoy_pct" class="sortable num">EPS / Rev YoY</th>
+              <th>核心訊號</th>
+            </tr>
+          </thead>
+          <tbody id="stocks-tbody"></tbody>
+        </table>
+      </div>
+      <p class="table-hint">提示：點擊任一列即可開啟右側深度剖析面板，查看 **60 日滾動 RS 軌跡互動圖** 與五維完整細項。</p>
+    </section>
+
+    <!-- TAB 2: Granular SEC EDGAR Industry Groups -->
+    <section class="tab-panel" id="panel-industries" role="tabpanel">
+      <div class="panel-intro">
+        <p class="muted-text">依據官方免費 <strong>SEC EDGAR CIK + SIC</strong> 代碼彙總入圍領漲股的細分產業強度。點擊任一產業列可立即篩選該產業個股。</p>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table" id="industries-table">
+          <thead>
+            <tr>
+              <th class="col-rank">排名</th>
+              <th>SEC EDGAR 細分產業群組</th>
+              <th>所屬板塊</th>
+              <th class="num">入圍家數</th>
+              <th class="num">平均 RS</th>
+              <th class="num">平均 DRIVE 分</th>
+              <th>產業龍頭 &amp; 代表股</th>
+            </tr>
+          </thead>
+          <tbody id="industries-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- TAB 3: ETF Peer Pool & Top 5 Correlated ETFs -->
+    <section class="tab-panel" id="panel-etfs" role="tabpanel">
+      <div id="correlated-etf-section" class="correlated-section hidden">
+        <div class="section-row">
+          <h2 class="section-heading">強勢產業高度關聯推薦 Top 5 ETF</h2>
+          <span class="muted-text">對應全美股前 10 強細分產業、剔除槓桿與單一衍生品</span>
+        </div>
+        <div class="etf-cards-grid" id="correlated-etf-grid"></div>
+      </div>
+
+      <div class="toolbar">
+        <div class="search-wrap">
+          <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+          <input type="search" id="etf-search" class="search-input" placeholder="搜尋 ETF 代號（如 CIBR, WCLD, FBT, IBB）…" />
+        </div>
+        <div class="filter-chips">
+          <button type="button" class="filter-chip active" id="etf-stage2-only">僅顯示 Stage 2 PASS</button>
+          <button type="button" class="filter-chip" id="etf-vcp-only">VCP Tight</button>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table class="data-table" id="etfs-table">
+          <thead>
+            <tr>
+              <th class="col-rank">#</th>
+              <th>ETF 代號</th>
+              <th>Stage 2</th>
+              <th class="num">收盤價</th>
+              <th class="num">50d 成交額</th>
+              <th class="num">RS 12M / 6M / 3M</th>
+              <th class="num">12M 報酬</th>
+              <th class="num">50MA 乖離</th>
+              <th>趨勢狀態</th>
+              <th>60 日軌跡摘要</th>
+            </tr>
+          </thead>
+          <tbody id="etfs-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- TAB 4: RS Step-Down Warnings -->
+    <section class="tab-panel" id="panel-stepdowns" role="tabpanel">
+      <div class="panel-intro">
+        <p class="muted-text">偵測近 1–3 個月曾站上 <strong>RS 85+</strong> 的前任領漲股，在近密遠疏滾動排名中出現階梯式急跌（1 個月 RS 下滑 &ge; 15 分）的風險警示清單。</p>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table" id="stepdowns-table">
+          <thead>
+            <tr>
+              <th class="col-rank">#</th>
+              <th>代號</th>
+              <th class="num">收盤價</th>
+              <th class="num">50d 成交額</th>
+              <th class="num">12M 報酬</th>
+              <th class="num">RS 12M / 6M / 3M</th>
+              <th class="num">1M 跌幅</th>
+              <th>滾動 RS 階梯下滑軌跡</th>
+            </tr>
+          </thead>
+          <tbody id="stepdowns-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- Stock / ETF Deep-Dive Side Drawer -->
+  <div class="drawer-backdrop hidden" id="drawer-backdrop" aria-hidden="true"></div>
+  <aside class="drawer hidden" id="detail-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title">
+    <div class="drawer-header">
+      <div>
+        <div class="drawer-title-row">
+          <h2 id="drawer-title" class="mono">--</h2>
+          <span class="drawer-score-badge mono" id="drawer-score">--</span>
+        </div>
+        <p class="drawer-subtitle" id="drawer-subtitle">--</p>
+      </div>
+      <button type="button" class="icon-btn" id="btn-close-drawer" aria-label="關閉詳情">&times;</button>
+    </div>
+
+    <div class="drawer-body" id="drawer-body">
+      <!-- Interactive 60-Day RS Rolling Trajectory Chart -->
+      <div class="drawer-section">
+        <div class="drawer-section-head">
+          <h3>60 日滾動 RS 軌跡（Rank-of-Ranks）</h3>
+          <div class="chart-legend">
+            <span class="leg-item"><i class="leg-dot leg-12m"></i>12M</span>
+            <span class="leg-item"><i class="leg-dot leg-6m"></i>6M</span>
+            <span class="leg-item"><i class="leg-dot leg-3m"></i>3M</span>
+          </div>
+        </div>
+        <div class="rs-chart-container" id="rs-chart-box"></div>
+        <div class="chart-readout mono" id="rs-chart-readout">將游標移至圖表上查看每日 RS 數值</div>
+      </div>
+
+      <!-- Dynamic 5-Pillar Detail Cards injected by JS -->
+      <div id="drawer-pillars"></div>
+    </div>
+  </aside>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

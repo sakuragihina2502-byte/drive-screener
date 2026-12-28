@@ -8,3 +8,5 @@ venv/
 report.txt
 summary.md
 .DS_Store
+vendor/
+.firebaserc

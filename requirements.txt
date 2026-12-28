@@ -4,3 +4,5 @@ yfinance>=0.2.40
 yahooquery>=2.3.7
 requests>=2.31.0
 lxml>=4.9.0
+fastapi>=0.115.0
+uvicorn>=0.32.0
