@@ -157,7 +157,7 @@
   function populateIndustryDropdown(industries) {
     const sel = $("industry-filter");
     const prev = state.industryFilter;
-    sel.innerHTML = `<option value="">全部細分產業 (${industries.length})</option>`;
+    sel.innerHTML = `<option value="">全部 MSCI GICS 子行業 (${industries.length})</option>`;
     industries.forEach((g) => {
       const opt = document.createElement("option");
       opt.value = g.industry;
@@ -174,7 +174,7 @@
 
     const filtered = stocks.filter((s) => {
       if (q) {
-        const hay = `${s.ticker} ${s.industry} ${s.sector}`.toLowerCase();
+        const hay = `${s.ticker} ${s.industry} ${s.gics_industry_group || ""} ${s.sector} ${s.gics_code || ""}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       if (state.industryFilter && s.industry !== state.industryFilter) return false;
@@ -254,7 +254,7 @@
                 <span class="ticker-sym">${escapeHtml(s.ticker)}</span>
                 ${s2Dot}
               </div>
-              <span class="ticker-ind" title="${escapeHtml(s.industry)} (${escapeHtml(s.sector)})">${grpTxt}${escapeHtml(s.industry)}</span>
+              <span class="ticker-ind" title="${escapeHtml(s.sector)} › ${escapeHtml(s.gics_industry_group || "")} › ${escapeHtml(s.industry)} (${escapeHtml(s.gics_code || "")})">${grpTxt}${escapeHtml(s.industry)}</span>
             </div>
           </td>
           <td class="num"><span class="score-pill mono ${scoreClass(s.drive_score)}">${fmtNum(s.drive_score, 1)}</span></td>
@@ -283,14 +283,14 @@
   }
 
   // --------------------------------------------------------------------------
-  // Tab 2: Granular SEC EDGAR Industries
+  // Tab 2: Official MSCI GICS Sub-Industries
   // --------------------------------------------------------------------------
   function renderIndustriesTable() {
     const list = (state.data && state.data.industries) || [];
     $("count-industries").textContent = list.length;
     const tbody = $("industries-tbody");
     if (!list.length) {
-      tbody.innerHTML = `<tr><td colspan="7" class="empty-state">目前資料集尚無細分產業統計。</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="8" class="empty-state">目前資料集尚無 MSCI GICS 行業統計。</td></tr>`;
       return;
     }
 
@@ -298,7 +298,11 @@
       .map(
         (g) => `<tr data-industry="${escapeHtml(g.industry)}">
           <td class="col-rank mono">#${g.rank}</td>
-          <td><strong>${escapeHtml(g.industry)}</strong></td>
+          <td>
+            <div><strong>${escapeHtml(g.industry)}</strong></div>
+            ${g.gics_code ? `<div class="mono muted-text" style="font-size:11px">GICS ${escapeHtml(g.gics_code)}</div>` : ""}
+          </td>
+          <td style="font-size:12.5px;color:var(--ink-secondary)">${escapeHtml(g.gics_industry_group || "--")}</td>
           <td><span class="sig-badge tag-neutral">${escapeHtml(g.sector)}</span></td>
           <td class="num mono">${g.count}</td>
           <td class="num mono">
@@ -574,6 +578,16 @@
         </div>
 
         <div class="pillar-block">
+          <h4>I — MSCI GICS® 行業分類</h4>
+          <div class="kv-grid">
+            <div class="kv-item"><span class="kv-k">GICS 板塊 (Sector)</span><span class="kv-v">${escapeHtml(stockObj.sector)}</span></div>
+            <div class="kv-item"><span class="kv-k">GICS 行業組 (Group)</span><span class="kv-v">${escapeHtml(stockObj.gics_industry_group || "Unknown")}</span></div>
+            <div class="kv-item"><span class="kv-k">GICS 子行業</span><span class="kv-v">${escapeHtml(stockObj.industry)}</span></div>
+            <div class="kv-item"><span class="kv-k">GICS 8 碼代碼</span><span class="kv-v mono">${escapeHtml(stockObj.gics_code || "N/A")}</span></div>
+          </div>
+        </div>
+
+        <div class="pillar-block">
           <h4>V — 量價收斂、籌碼與乖離風控</h4>
           <div class="kv-grid">
             <div class="kv-item"><span class="kv-k">MVP Ants 訊號</span><span class="kv-v">${escapeHtml(stockObj.mvp_status)}</span></div>
@@ -586,7 +600,7 @@
         </div>
 
         <div class="pillar-block">
-          <h4>E — 季度基本面與 SEC EDGAR 產業來源</h4>
+          <h4>E — 季度基本面與資料來源</h4>
           <div class="kv-grid">
             <div class="kv-item"><span class="kv-k">最新季 EPS YoY</span><span class="kv-v mono">${stockObj.eps_turnaround ? "Turnaround (轉虧為盈)" : fmtPct(stockObj.latest_eps_yoy_pct, 1)}</span></div>
             <div class="kv-item"><span class="kv-k">最新季營收 YoY</span><span class="kv-v mono">${fmtPct(stockObj.latest_sales_yoy_pct, 1)}</span></div>

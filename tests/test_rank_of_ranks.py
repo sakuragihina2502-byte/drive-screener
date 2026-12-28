@@ -178,24 +178,52 @@ class TestDriveFivePillarImprovements(unittest.TestCase):
         self.assertFalse(is_turn_clean)
         self.assertEqual(yoy_clean, [50.0, 60.0, 70.0, 80.0])
 
-    def test_i_sec_edgar_sic_mapping_and_formatting(self):
-        sic_to_sector = self.mod._sic_to_sector
-        fmt = self.mod._format_sic_description
+    def test_i_msci_gics_taxonomy_and_resolution(self):
+        # Verify official MSCI GICS 2023+ structural counts
+        self.assertEqual(len(self.mod.GICS_SECTORS), 11)
+        self.assertEqual(len(self.mod.GICS_INDUSTRY_GROUPS), 25)
+        self.assertEqual(len(self.mod.GICS_SUB_INDUSTRIES), 163)
 
-        self.assertEqual(sic_to_sector("3674", "SEMICONDUCTORS & RELATED DEVICES"), "Technology")
-        self.assertEqual(sic_to_sector("7372", "SERVICES-PREPACKAGED SOFTWARE"), "Technology")
-        self.assertEqual(sic_to_sector("2836", "BIOLOGICAL PRODUCTS, (NO DIAGNOSTIC SUBSTANCES)"), "Healthcare")
-        self.assertEqual(sic_to_sector("6798", "REAL ESTATE INVESTMENT TRUSTS"), "Real Estate")
-        self.assertEqual(sic_to_sector("4412", "DEEP SEA FOREIGN TRANSPORTATION OF FREIGHT"), "Industrials")
-        self.assertEqual(sic_to_sector("1311", "CRUDE PETROLEUM & NATURAL GAS"), "Energy")
-        self.assertEqual(sic_to_sector("4911", "ELECTRIC SERVICES"), "Utilities")
-        self.assertEqual(sic_to_sector("6021", "NATIONAL COMMERCIAL BANKS"), "Financial Services")
-        self.assertEqual(sic_to_sector("7900", "SERVICES-AMUSEMENT & RECREATION SERVICES"), "Communication Services")
+        map_gics = self.mod.map_text_to_gics
 
-        self.assertEqual(fmt("SERVICES-PREPACKAGED SOFTWARE"), "Prepackaged Software")
-        self.assertEqual(fmt("SEMICONDUCTORS & RELATED DEVICES"), "Semiconductors & Related Devices")
-        self.assertEqual(fmt("RETAIL-CATALOG & MAIL-ORDER HOUSES"), "Catalog & Mail-Order Houses")
-        self.assertEqual(fmt("PHARMACEUTICAL PREPARATIONS, NEC"), "Pharmaceutical Preparations")
+        # Exact official GICS 2023+ reclassifications
+        pay = map_gics("Financials", "Transaction & Payment Processing Services")
+        self.assertEqual(pay.sector, "Financials")
+        self.assertEqual(pay.industry_group, "Financial Services")
+        self.assertEqual(pay.sub_industry_code, "40201060")
+
+        dpo = map_gics("Industrials", "Data Processing & Outsourced Services")
+        self.assertEqual(dpo.sector, "Industrials")
+        self.assertEqual(dpo.industry_group, "Commercial & Professional Services")
+        self.assertEqual(dpo.sub_industry_code, "20202030")
+
+        dc_reit = map_gics("Real Estate", "Data Center REITs")
+        self.assertEqual(dc_reit.sector, "Real Estate")
+        self.assertEqual(dc_reit.industry_group, "Equity Real Estate Investment Trusts (REITs)")
+        self.assertEqual(dc_reit.sub_industry_code, "60108050")
+
+        # Yahoo / NASDAQ crosswalk into official MSCI GICS
+        sw = map_gics("Technology", "Software - Infrastructure")
+        self.assertEqual(sw.sector, "Information Technology")
+        self.assertEqual(sw.industry_group, "Software & Services")
+        self.assertEqual(sw.sub_industry, "Systems Software")
+        self.assertEqual(sw.sub_industry_code, "45103020")
+
+        semi = map_gics("Technology", "Semiconductors")
+        self.assertEqual(semi.sector, "Information Technology")
+        self.assertEqual(semi.industry_group, "Semiconductors & Semiconductor Equipment")
+        self.assertEqual(semi.sub_industry_code, "45301020")
+
+        bio = map_gics("Healthcare", "Biotechnology")
+        self.assertEqual(bio.sector, "Health Care")
+        self.assertEqual(bio.industry_group, "Pharmaceuticals, Biotechnology & Life Sciences")
+        self.assertEqual(bio.sub_industry_code, "35201010")
+
+        ship = map_gics("Industrials", "Marine Shipping")
+        self.assertEqual(ship.sector, "Industrials")
+        self.assertEqual(ship.industry_group, "Transportation")
+        self.assertEqual(ship.sub_industry, "Marine Transportation")
+        self.assertEqual(ship.sub_industry_code, "20303010")
 
 
 if __name__ == "__main__":

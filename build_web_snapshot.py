@@ -182,6 +182,7 @@ def _parse_summary_md(md_text: str) -> Dict[str, Any]:
 
 
 def _build_industries(stocks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    import math
     groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for s in stocks:
         ind = s.get("industry") or "Unknown"
@@ -190,43 +191,79 @@ def _build_industries(stocks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
     ranked: List[Dict[str, Any]] = []
     for ind, items in groups.items():
-        items_sorted = sorted(items, key=lambda x: (x.get("rs_rating") or 0, x.get("drive_score") or 0), reverse=True)
+        items_sorted = sorted(
+            items,
+            key=lambda x: (x.get("rs_rating") or 0, -(x.get("dist_from_52w_high_pct") or 0), x.get("drive_score") or 0),
+            reverse=True,
+        )
         avg_rs = round(sum((x.get("rs_rating") or 0) for x in items) / len(items), 1)
         avg_score = round(sum((x.get("drive_score") or 0) for x in items) / len(items), 1)
-        rank = items_sorted[0].get("industry_group_rank") or 999
+        strength = round(avg_rs + min(8.0, 2.5 * math.log1p(len(items))), 2)
         ranked.append(
             {
-                "rank": rank,
                 "industry": ind,
+                "gics_code": items_sorted[0].get("gics_code") or "",
+                "gics_industry_group": items_sorted[0].get("gics_industry_group") or "Unknown",
                 "sector": items_sorted[0].get("sector") or "Unknown",
                 "count": len(items),
                 "avg_rs": avg_rs,
                 "avg_score": avg_score,
+                "group_strength": strength,
                 "leader": items_sorted[0]["ticker"],
                 "top_tickers": [x["ticker"] for x in items_sorted[:5]],
+                "_members": items_sorted,
             }
         )
-    ranked.sort(key=lambda x: (x["rank"], -x["avg_rs"], -x["count"]))
+    ranked.sort(key=lambda x: (x["count"] >= 2, x["group_strength"], x["avg_rs"]), reverse=True)
+    for g_rank, info in enumerate(ranked, start=1):
+        info["rank"] = g_rank
+        for s_rank, st in enumerate(info["_members"], start=1):
+            st["industry_group_rank"] = g_rank
+            st["industry_stock_rank"] = s_rank
+            st["is_industry_leader"] = (
+                s_rank == 1 and bool(st.get("uptrend_template_pass")) and (st.get("rs_rating") or 0) >= 80
+            )
+        del info["_members"]
     return ranked
 
 
-def build_snapshot(input_dir: Path, output_path: Path, run_label: str = "GitHub Actions Run #9 (Full US Market)") -> Dict[str, Any]:
+def build_snapshot(input_dir: Path, output_path: Path, run_label: str = "Full US Market (MSCI GICS®)") -> Dict[str, Any]:
+    from gics_taxonomy import map_text_to_gics
+
     summary_md = (input_dir / "summary.md").read_text(encoding="utf-8") if (input_dir / "summary.md").exists() else ""
     parsed_meta = _parse_summary_md(summary_md)
 
-    # 1. Enriched Finalists (120 stocks)
+    # 1. Enriched Finalists (120 stocks), normalized to official MSCI GICS®
     stocks: List[Dict[str, Any]] = []
     with (input_dir / "drive_screening_results.csv").open(encoding="utf-8-sig") as f:
         for row in csv.DictReader(f):
+            raw_sec = row.get("sector") or "Unknown"
+            raw_ind = row.get("industry") or "Unknown"
+            gics_code = row.get("gics_code") or ""
+            gics_grp = row.get("gics_industry_group") or "Unknown"
+            prov = row.get("fundamentals_provider") or "yfinance"
+            if not gics_code or gics_grp == "Unknown":
+                gics = map_text_to_gics(raw_sec, raw_ind, source="msci_gics")
+                if gics.is_known:
+                    raw_sec = gics.sector
+                    gics_grp = gics.industry_group
+                    raw_ind = gics.sub_industry
+                    gics_code = gics.sub_industry_code
+                    prov = prov.replace("+sec_edgar", "+msci_gics")
+                    if "gics" not in prov.lower():
+                        prov = f"{prov}+msci_gics"
+
             stocks.append(
                 {
                     "ticker": row["ticker"],
                     "peer_pool": row.get("peer_pool", "INSTITUTIONAL_STOCK"),
                     "drive_score": _to_float(row.get("drive_score")) or 0.0,
-                    "sector": row.get("sector") or "Unknown",
+                    "sector": raw_sec,
                     "sector_rank": _to_int(row.get("sector_rank")),
                     "is_sector_leader": _to_bool(row.get("is_sector_leader")),
-                    "industry": row.get("industry") or "Unknown",
+                    "gics_industry_group": gics_grp,
+                    "gics_code": gics_code,
+                    "industry": raw_ind,
                     "industry_group_rank": _to_int(row.get("industry_group_rank")),
                     "industry_stock_rank": _to_int(row.get("industry_stock_rank")),
                     "is_industry_leader": _to_bool(row.get("is_industry_leader")),
@@ -280,7 +317,7 @@ def build_snapshot(input_dir: Path, output_path: Path, run_label: str = "GitHub 
                     "latest_eps_surprise_pct": _to_float(row.get("latest_eps_surprise_pct")),
                     "days_to_earnings": _to_int(row.get("days_to_earnings")),
                     "earnings_soon": _to_bool(row.get("earnings_soon")),
-                    "fundamentals_provider": row.get("fundamentals_provider") or "yfinance",
+                    "fundamentals_provider": prov,
                 }
             )
 
@@ -327,13 +364,13 @@ def build_snapshot(input_dir: Path, output_path: Path, run_label: str = "GitHub 
             etfs_selected.append(etfs_by_ticker[pt])
             seen_etfs.add(pt)
 
-    # Curated Top 5 Industry-Correlated ETFs tied to Top Granular Industries
+    # Curated Top 5 Industry-Correlated ETFs tied to Top MSCI GICS Sub-Industries
     correlated_defs = [
-        ("CIBR", "Grp#1 資安軟體 (S, RBRK, NTSK, NET)", "流動性最佳資安 ETF，短中長 RS 全面 98–99 加速"),
-        ("WCLD", "Grp#1 & #5 雲端 / SaaS (SHOP, NET, HNGE)", "VCP 緊湊收斂 + 僅 +0.58 ATR 低乖離，買點位置佳"),
-        ("FBT", "Grp#3 & #7 生技製藥 (KNSA, FENC, RLAY, REGN)", "生技製藥領漲核心，Stage 2 PASS + RS 98"),
-        ("RSPH", "Grp#6–#8 醫材 / 製藥 / 醫院 (RCEL, GKOS, THC)", "等權醫療保健 ETF，VCP 收斂 + +1.28 ATR 低乖離"),
-        ("BOAT", "Grp#10 遠洋航運 / 油輪 (CMBT, DHT, ECO)", "對應全場平均分最高族群 (72.9)，RS 97/93/92 加速"),
+        ("CIBR", "GICS #1 Application Software (S, RBRK, NTSK, NET)", "流動性最佳資安 ETF，短中長 RS 全面 98–99 加速"),
+        ("WCLD", "GICS #1 & #4 Software & Internet Infra (SHOP, NET, HNGE)", "VCP 緊湊收斂 + 僅 +0.58 ATR 低乖離，買點位置佳"),
+        ("FBT", "GICS #3 & #6 Biotechnology & Pharma (KNSA, FENC, RLAY, REGN)", "生技製藥領漲核心，Stage 2 PASS + RS 98"),
+        ("RSPH", "GICS #2 Health Care Equipment & Facilities (RCEL, GKOS, THC)", "等權醫療保健 ETF，VCP 收斂 + +1.28 ATR 低乖離"),
+        ("BOAT", "GICS #9 Marine Transportation (CMBT, DHT, ECO)", "對應全場平均分最高族群 (72.9)，RS 97/93/92 加速"),
     ]
     correlated_etfs: List[Dict[str, Any]] = []
     for sym, theme, rationale in correlated_defs:

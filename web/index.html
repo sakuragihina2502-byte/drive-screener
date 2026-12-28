@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>DRIVE Momentum Screener v2 — 全美股五維動能與 Rank-of-Ranks RS 選股系統</title>
-  <meta name="description" content="DRIVE 五維動能選股系統：結合大盤擇時、Rank-of-Ranks 60日滾動 RS、SEC EDGAR 細分產業群組、VCP/MVP 量價收斂與基本面加速分析。" />
+  <meta name="description" content="DRIVE 五維動能選股系統：結合大盤擇時、Rank-of-Ranks 60日滾動 RS、MSCI GICS® 行業分類（11 板塊 / 25 行業組 / 163 子行業）、VCP/MVP 量價收斂與基本面加速分析。" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet" />
@@ -44,7 +44,7 @@
       <div class="scan-panel-header">
         <div>
           <h2 class="section-heading">即時雲端掃描工作台（Python LIVE Engine）</h2>
-          <p class="muted-text">透過 Cloud Run 後端即時下載 18 個月日線、計算 Rank-of-Ranks RS 與 SEC EDGAR 細分產業。</p>
+          <p class="muted-text">透過 Cloud Run 後端即時下載 18 個月日線、計算 Rank-of-Ranks RS 與官方 MSCI GICS® 行業分類。</p>
         </div>
         <button type="button" class="icon-btn" id="btn-close-scan" aria-label="關閉掃描面板">&times;</button>
       </div>
@@ -99,11 +99,11 @@
             <input type="number" id="input-max-fund" class="text-input mono" value="50" min="5" max="120" step="5" />
           </div>
           <div class="field-group">
-            <label for="input-provider" class="field-label">基本面來源</label>
+            <label for="input-provider" class="field-label">基本面與行業來源</label>
             <select id="input-provider" class="select-input">
-              <option value="auto" selected>Auto (Yahoo + SEC EDGAR)</option>
-              <option value="yfinance">yfinance + SEC EDGAR</option>
-              <option value="yahooquery">yahooquery + SEC EDGAR</option>
+              <option value="auto" selected>Auto (Yahoo + MSCI GICS)</option>
+              <option value="yfinance">yfinance + MSCI GICS</option>
+              <option value="yahooquery">yahooquery + MSCI GICS</option>
             </select>
           </div>
         </div>
@@ -182,7 +182,7 @@
         候選個股 <span class="tab-count mono" id="count-stocks">0</span>
       </button>
       <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="industries" id="tab-industries">
-        強勢產業 (SEC SIC) <span class="tab-count mono" id="count-industries">0</span>
+        強勢產業 (MSCI GICS) <span class="tab-count mono" id="count-industries">0</span>
       </button>
       <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="etfs" id="tab-etfs">
         ETF 榜單 &amp; 關聯推薦 <span class="tab-count mono" id="count-etfs">0</span>
@@ -197,11 +197,11 @@
       <div class="toolbar">
         <div class="search-wrap">
           <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
-          <input type="search" id="stock-search" class="search-input" placeholder="搜尋代號、細分產業或板塊…" />
+          <input type="search" id="stock-search" class="search-input" placeholder="搜尋代號、GICS 子行業、行業組或板塊…" />
         </div>
 
-        <select id="industry-filter" class="select-input compact-select" aria-label="依細分產業篩選">
-          <option value="">全部細分產業</option>
+        <select id="industry-filter" class="select-input compact-select" aria-label="依 MSCI GICS 子行業篩選">
+          <option value="">全部 MSCI GICS 子行業</option>
         </select>
 
         <div class="filter-chips" id="stock-filters">
@@ -221,7 +221,7 @@
           <thead>
             <tr>
               <th class="col-rank">#</th>
-              <th data-sort="ticker" class="sortable">代號 / 細分產業</th>
+              <th data-sort="ticker" class="sortable">代號 / MSCI GICS 子行業</th>
               <th data-sort="drive_score" class="sortable num active-sort">DRIVE 分</th>
               <th data-sort="close" class="sortable num">收盤價</th>
               <th data-sort="avg_dollar_vol_50" class="sortable num">50d 成交額</th>
@@ -239,22 +239,23 @@
       <p class="table-hint">提示：點擊任一列即可開啟右側深度剖析面板，查看 **60 日滾動 RS 軌跡互動圖** 與五維完整細項。</p>
     </section>
 
-    <!-- TAB 2: Granular SEC EDGAR Industry Groups -->
+    <!-- TAB 2: Official MSCI GICS Sub-Industries -->
     <section class="tab-panel" id="panel-industries" role="tabpanel">
       <div class="panel-intro">
-        <p class="muted-text">依據官方免費 <strong>SEC EDGAR CIK + SIC</strong> 代碼彙總入圍領漲股的細分產業強度。點擊任一產業列可立即篩選該產業個股。</p>
+        <p class="muted-text">採用 <a href="https://www.msci.com/indexes/index-resources/gics" target="_blank" rel="noopener noreferrer"><strong>MSCI GICS®</strong></a> 四層標準分類（11 板塊 / 25 行業組 / 74 行業 / 163 子行業）彙總領漲群組。點擊任一列可立即篩選該子行業個股。</p>
       </div>
       <div class="table-wrap">
         <table class="data-table" id="industries-table">
           <thead>
             <tr>
               <th class="col-rank">排名</th>
-              <th>SEC EDGAR 細分產業群組</th>
-              <th>所屬板塊</th>
-              <th class="num">入圍家數</th>
+              <th>GICS 子行業 (Sub-Industry)</th>
+              <th>GICS 行業組 (Industry Group)</th>
+              <th>GICS 板塊</th>
+              <th class="num">家數</th>
               <th class="num">平均 RS</th>
-              <th class="num">平均 DRIVE 分</th>
-              <th>產業龍頭 &amp; 代表股</th>
+              <th class="num">平均分</th>
+              <th>龍頭 &amp; 代表股</th>
             </tr>
           </thead>
           <tbody id="industries-tbody"></tbody>

@@ -51,6 +51,16 @@ import numpy as np
 import pandas as pd
 import requests
 
+from gics_taxonomy import (
+    GICS_INDUSTRY_GROUPS,
+    GICS_SECTORS,
+    GICS_SUB_INDUSTRIES,
+    GicsClassification,
+    from_gics_code,
+    map_text_to_gics,
+    resolve_gics_classification,
+)
+
 
 
 # ---------------------------------------------------------------------------
@@ -81,6 +91,8 @@ class StockFundamentals:
     ticker: str
     sector: str = "Unknown"
     industry: str = "Unknown"
+    gics_industry_group: str = "Unknown"
+    gics_code: str = ""
     eps_yoy_quarters: List[float] = field(default_factory=list)       # oldest -> newest (%)
     sales_yoy_quarters: List[float] = field(default_factory=list)     # oldest -> newest (%)
     margin_quarters: List[float] = field(default_factory=list)        # oldest -> newest (%)
@@ -130,6 +142,8 @@ class StockScreenResult:
     sector_rank: int = 0
     is_sector_leader: bool = False
     industry: str = "Unknown"
+    gics_industry_group: str = "Unknown"
+    gics_code: str = ""
     industry_group_rank: int = 0
     industry_stock_rank: int = 0
     is_industry_leader: bool = False
@@ -1368,6 +1382,8 @@ def _build_screen_result(
         ticker=t,
         sector=fund.sector,
         industry=fund.industry,
+        gics_industry_group=fund.gics_industry_group,
+        gics_code=fund.gics_code,
         close=tech_row["close"],
         high_52w=tech_row["high_52w"],
         low_52w=tech_row.get("low_52w", 0.0),
@@ -1477,6 +1493,8 @@ def _rank_sectors_and_industries(
         group_strength = round(avg_rs + min(8.0, 2.5 * np.log1p(len(group))), 2)
         industry_summary.append({
             "industry": ind_name,
+            "gics_industry_group": group[0].gics_industry_group,
+            "gics_code": group[0].gics_code,
             "sector": group[0].sector,
             "count": len(group),
             "avg_rs": avg_rs,
@@ -1895,351 +1913,9 @@ def download_price_history_batch(
 
 
 # ---------------------------------------------------------------------------
-# Official Free SEC EDGAR SIC Industry & Sector Lookup (Rate-Limit Safe)
+# Official MSCI GICS® Industry Classification (replaces legacy SEC EDGAR SIC)
+# See gics_taxonomy.py (11 Sectors / 25 Industry Groups / 163 Sub-Industries)
 # ---------------------------------------------------------------------------
-
-def _sec_edgar_headers(host: str = "www.sec.gov") -> Dict[str, str]:
-    """
-    Build SEC EDGAR Fair Access compliant headers.
-    SEC strictly requires `User-Agent: CompanyName ContactEmail@domain.com`
-    (no slashes/parentheses) plus `Accept-Encoding: gzip, deflate` and matching `Host`.
-    """
-    ua = os.environ.get("SEC_EDGAR_USER_AGENT", "DriveMomentumScreener research@drivescreener.org").strip()
-    return {
-        "User-Agent": ua,
-        "Accept": "application/json, text/plain, */*",
-        "Accept-Encoding": "gzip, deflate",
-        "Host": host,
-    }
-
-
-_SEC_CIK_CACHE: Optional[Dict[str, str]] = None
-_SEC_CIK_LOCK = threading.Lock()
-_SEC_RATE_LOCK = threading.Lock()
-_SEC_LAST_REQ_TS = 0.0
-_SEC_SESSION = requests.Session()
-
-_NASDAQ_INDUSTRY_CACHE: Optional[Dict[str, Tuple[str, str]]] = None
-_NASDAQ_INDUSTRY_LOCK = threading.Lock()
-
-_SIC_PREFIX_STRIP_RE = re.compile(
-    r"^(SERVICES|RETAIL|WHOLESALE)-",
-    re.IGNORECASE,
-)
-
-
-def _format_sic_description(desc: str) -> str:
-    """Format SEC ALL-CAPS SIC descriptions into concise, readable Title Case."""
-    cleaned = desc.strip()
-    if not cleaned:
-        return "Unknown"
-    cleaned = _SIC_PREFIX_STRIP_RE.sub("", cleaned).strip()
-    # Replace ", NEC" (Not Elsewhere Classified) suffix for readability
-    cleaned = re.sub(r",?\s*\bNEC\b\.?$", "", cleaned, flags=re.IGNORECASE).strip()
-
-    acronyms = {"TV", "IT", "HVAC", "R&D", "REIT", "REITS", "AI", "EV", "LNG"}
-    small_words = {"and", "or", "of", "the", "for", "in", "to", "with", "on", "by", "ex", "excl."}
-    words = cleaned.split()
-    out_words: List[str] = []
-    for idx, w in enumerate(words):
-        upper_w = w.upper()
-        if upper_w in acronyms:
-            out_words.append(upper_w)
-        elif w == "&":
-            out_words.append("&")
-        elif idx > 0 and w.lower() in small_words:
-            out_words.append(w.lower())
-        else:
-            # Handle hyphenated words cleanly (e.g. MAIL-ORDER -> Mail-Order)
-            parts = [p.capitalize() if p.upper() not in acronyms else p.upper() for p in w.split("-")]
-            out_words.append("-".join(parts))
-    return " ".join(out_words) or "Unknown"
-
-
-def _sic_to_sector(sic_code: str, sic_desc: str = "") -> str:
-    """
-    Map official 4-digit SEC Standard Industrial Classification (SIC) code (0100-9999)
-    to standard 11 equity sectors (GICS-aligned).
-    """
-    try:
-        code = int(str(sic_code).strip())
-    except (ValueError, TypeError):
-        return "Unknown"
-
-    desc_u = sic_desc.upper()
-
-    # Real Estate & REITs
-    if code == 6798 or (6500 <= code <= 6599) or "REAL ESTATE INVESTMENT TRUST" in desc_u:
-        return "Real Estate"
-
-    # Healthcare (Pharma, Biotech, Medical Devices, Drug Retail/Wholesale, Health Services)
-    if (
-        (2830 <= code <= 2836)
-        or (3840 <= code <= 3851)
-        or code in {5047, 5122, 5912}
-        or (8000 <= code <= 8099)
-    ):
-        return "Healthcare"
-
-    # Technology (Computers, Semis, Comm Equipment, Instruments, Software & Data Processing)
-    if (
-        (3570 <= code <= 3579)
-        or (3660 <= code <= 3679)
-        or (3690 <= code <= 3699)
-        or (3812 <= code <= 3829)
-        or code in {5045, 5734}
-        or (7370 <= code <= 7379)
-    ):
-        return "Technology"
-
-    # Communication Services (Telecom, Broadcasting, Advertising, Media/Entertainment/Sports)
-    if (
-        (4800 <= code <= 4899)
-        or (7310 <= code <= 7319)
-        or (7800 <= code <= 7999)
-        or (2700 <= code <= 2749)
-    ):
-        return "Communication Services"
-
-    # Energy (Coal, Oil & Gas Extraction/Services, Petroleum Refining, Pipelines)
-    if (
-        (1200 <= code <= 1399)
-        or (2900 <= code <= 2999)
-        or (4600 <= code <= 4699)
-        or code in {5171, 5172, 5541}
-    ):
-        return "Energy"
-
-    # Utilities (Electric, Gas & Water/Sanitary Services)
-    if 4900 <= code <= 4999:
-        return "Utilities"
-
-    # Financial Services (Banks, Credit, Brokers, Insurance, Investment Offices)
-    if 6000 <= code <= 6799:
-        return "Financial Services"
-
-    # Consumer Defensive (Agriculture, Food/Beverage/Tobacco, Household/Personal Care, Grocery)
-    if (
-        (100 <= code <= 999)
-        or (2000 <= code <= 2199)
-        or (2840 <= code <= 2844)
-        or (5140 <= code <= 5199)
-        or (5400 <= code <= 5499)
-        or code == 5331
-    ):
-        return "Consumer Defensive"
-
-    # Basic Materials (Metal Mining, Quarrying, Wood, Paper, Chemicals, Stone/Glass, Primary Metals)
-    if (
-        (1000 <= code <= 1099)
-        or (1400 <= code <= 1499)
-        or (2400 <= code <= 2499)
-        or (2600 <= code <= 2699)
-        or (2800 <= code <= 2899)
-        or (3200 <= code <= 3399)
-    ):
-        return "Basic Materials"
-
-    # Consumer Cyclical (Apparel, Furniture, Auto, Retail, Restaurants, Lodging, Personal Services)
-    if (
-        (2200 <= code <= 2399)
-        or (2500 <= code <= 2599)
-        or (3000 <= code <= 3199)
-        or (3710 <= code <= 3719)
-        or (3900 <= code <= 3999)
-        or (5200 <= code <= 5999)
-        or (7000 <= code <= 7299)
-        or (7500 <= code <= 7699)
-    ):
-        return "Consumer Cyclical"
-
-    # Industrials (Construction, Machinery, Aerospace/Defense, Transport/Shipping, Business Services, Engineering)
-    if (
-        (1500 <= code <= 1799)
-        or (2750 <= code <= 2799)
-        or (3400 <= code <= 3899)
-        or (4000 <= code <= 4799)
-        or (5000 <= code <= 5139)
-        or (7300 <= code <= 7399)
-        or (8100 <= code <= 8999)
-    ):
-        return "Industrials"
-
-    return "Unknown"
-
-
-def _sec_get_json(url: str, host: str, timeout: int = 20, max_retries: int = 2) -> Dict[str, Any]:
-    """Rate-limited GET helper for SEC EDGAR JSON endpoints with polite retry on 429/5xx."""
-    global _SEC_LAST_REQ_TS
-    headers = _sec_edgar_headers(host)
-    last_exc: Optional[Exception] = None
-    for attempt in range(max_retries + 1):
-        with _SEC_RATE_LOCK:
-            now = time.monotonic()
-            wait = 0.14 - (now - _SEC_LAST_REQ_TS)
-            if wait > 0:
-                time.sleep(wait)
-            _SEC_LAST_REQ_TS = time.monotonic()
-        try:
-            resp = _SEC_SESSION.get(url, headers=headers, timeout=timeout)
-            if resp.status_code in {429, 500, 502, 503, 504} and attempt < max_retries:
-                time.sleep(0.6 * (attempt + 1))
-                continue
-            if resp.status_code == 403:
-                snippet = re.sub(r"\s+", " ", (resp.text or "")[:140]).strip()
-                raise requests.HTTPError(f"403 Forbidden ({url}) body={snippet!r}", response=resp)
-            resp.raise_for_status()
-            return resp.json()
-        except Exception as exc:
-            last_exc = exc
-            if attempt < max_retries and isinstance(exc, (requests.Timeout, requests.ConnectionError)):
-                time.sleep(0.5 * (attempt + 1))
-                continue
-            break
-    assert last_exc is not None
-    raise last_exc
-
-
-def _get_sec_cik_map(timeout: int = 25) -> Dict[str, str]:
-    """
-    Lazily load and cache the official SEC EDGAR Ticker -> 10-digit CIK dictionary
-    from company_tickers.json (+ company_tickers_exchange.json). Thread-safe.
-    """
-    global _SEC_CIK_CACHE
-    if _SEC_CIK_CACHE is not None:
-        return _SEC_CIK_CACHE
-
-    with _SEC_CIK_LOCK:
-        if _SEC_CIK_CACHE is not None:
-            return _SEC_CIK_CACHE
-
-        cik_map: Dict[str, str] = {}
-        # Primary: company_tickers.json
-        try:
-            payload = _sec_get_json(
-                "https://www.sec.gov/files/company_tickers.json",
-                host="www.sec.gov",
-                timeout=timeout,
-            )
-            for item in payload.values():
-                raw_t = str(item.get("ticker", "")).strip().upper()
-                cik_val = item.get("cik_str")
-                if raw_t and cik_val is not None:
-                    cik10 = f"{int(cik_val):010d}"
-                    cik_map[raw_t] = cik10
-                    if "." in raw_t:
-                        cik_map[raw_t.replace(".", "-")] = cik10
-                    if "-" in raw_t:
-                        cik_map[raw_t.replace("-", ".")] = cik10
-        except Exception as exc:
-            print(f"[WARN] SEC EDGAR company_tickers.json lookup failed: {exc}", file=sys.stderr)
-
-        # Supplement: company_tickers_exchange.json (covers additional exchange-listed / ADR tickers)
-        try:
-            payload = _sec_get_json(
-                "https://www.sec.gov/files/company_tickers_exchange.json",
-                host="www.sec.gov",
-                timeout=timeout,
-            )
-            fields = payload.get("fields", [])
-            rows = payload.get("data", [])
-            if "cik" in fields and "ticker" in fields:
-                cik_idx = fields.index("cik")
-                t_idx = fields.index("ticker")
-                for row in rows:
-                    raw_t = str(row[t_idx]).strip().upper()
-                    cik_val = row[cik_idx]
-                    if raw_t and cik_val is not None and raw_t not in cik_map:
-                        cik10 = f"{int(cik_val):010d}"
-                        cik_map[raw_t] = cik10
-                        if "." in raw_t:
-                            cik_map.setdefault(raw_t.replace(".", "-"), cik10)
-                        if "-" in raw_t:
-                            cik_map.setdefault(raw_t.replace("-", "."), cik10)
-        except Exception as exc:
-            print(f"[WARN] SEC EDGAR company_tickers_exchange.json lookup failed: {exc}", file=sys.stderr)
-
-        _SEC_CIK_CACHE = cik_map
-        if cik_map:
-            print(f"[INFO] Loaded official SEC EDGAR CIK table: {len(cik_map):,} ticker mappings.")
-        return _SEC_CIK_CACHE
-
-
-def fetch_sec_edgar_sic_industry(ticker: str, timeout: int = 15) -> Tuple[str, str, Optional[str]]:
-    """
-    Fetch official SEC EDGAR SIC code & description for `ticker` via data.sec.gov/submissions,
-    respecting SEC Fair Access rate limit (<= ~7 req/s).
-    Returns (sector, formatted_industry, sic_code).
-    """
-    cik_map = _get_sec_cik_map()
-    sym = ticker.strip().upper()
-    cik10 = cik_map.get(sym) or cik_map.get(sym.replace("-", ".")) or cik_map.get(sym.replace(".", "-"))
-    if not cik10:
-        return "Unknown", "Unknown", None
-
-    try:
-        url = f"https://data.sec.gov/submissions/CIK{cik10}.json"
-        data = _sec_get_json(url, host="data.sec.gov", timeout=timeout)
-        sic_code = str(data.get("sic") or "").strip()
-        sic_desc = str(data.get("sicDescription") or "").strip()
-        if not sic_code and not sic_desc:
-            return "Unknown", "Unknown", None
-        sector = _sic_to_sector(sic_code, sic_desc)
-        industry = _format_sic_description(sic_desc) if sic_desc else f"SIC {sic_code}"
-        return sector, industry, (sic_code or None)
-    except Exception as exc:
-        print(f"[WARN] SEC EDGAR SIC lookup failed for {ticker} (CIK {cik10}): {exc}", file=sys.stderr)
-        return "Unknown", "Unknown", None
-
-
-def _get_nasdaq_industry_map(timeout: int = 25) -> Dict[str, Tuple[str, str]]:
-    """
-    Secondary free official exchange fallback: single bulk request to NASDAQ Stock Screener JSON
-    (covers NYSE/NASDAQ/AMEX stocks with Sector & Industry). Only loaded if a ticker remains
-    Unknown after Yahoo Finance and SEC EDGAR SIC lookup.
-    """
-    global _NASDAQ_INDUSTRY_CACHE
-    if _NASDAQ_INDUSTRY_CACHE is not None:
-        return _NASDAQ_INDUSTRY_CACHE
-
-    with _NASDAQ_INDUSTRY_LOCK:
-        if _NASDAQ_INDUSTRY_CACHE is not None:
-            return _NASDAQ_INDUSTRY_CACHE
-
-        mapping: Dict[str, Tuple[str, str]] = {}
-        try:
-            url = "https://api.nasdaq.com/api/screener/stocks?tableonly=true&limit=25000&download=true"
-            headers = {
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-                ),
-                "Accept": "application/json, text/plain, */*",
-                "Origin": "https://www.nasdaq.com",
-                "Referer": "https://www.nasdaq.com/",
-            }
-            resp = requests.get(url, headers=headers, timeout=timeout)
-            resp.raise_for_status()
-            rows = (resp.json().get("data") or {}).get("rows") or []
-            for row in rows:
-                sym = str(row.get("symbol", "")).strip().upper()
-                sec = str(row.get("sector", "") or "").strip()
-                ind = str(row.get("industry", "") or "").strip()
-                if sym and (sec or ind):
-                    pair = (sec or "Unknown", ind or "Unknown")
-                    mapping[sym] = pair
-                    if "/" in sym:
-                        mapping[sym.replace("/", "-")] = pair
-                    if "." in sym:
-                        mapping[sym.replace(".", "-")] = pair
-            if mapping:
-                print(f"[INFO] Loaded NASDAQ Screener fallback table: {len(mapping):,} symbols.")
-        except Exception as exc:
-            print(f"[WARN] NASDAQ Screener industry fallback failed: {exc}", file=sys.stderr)
-
-        _NASDAQ_INDUSTRY_CACHE = mapping
-        return _NASDAQ_INDUSTRY_CACHE
-
 
 def _fetch_fundamentals_for_ticker(
     ticker: str,
@@ -2247,7 +1923,7 @@ def _fetch_fundamentals_for_ticker(
     av_api_key: Optional[str] = None,
     finnhub_api_key: Optional[str] = None,
 ) -> StockFundamentals:
-    """Fetch and merge fundamentals for a single ticker, with official SEC EDGAR SIC fallback."""
+    """Fetch and merge fundamentals for a single ticker, normalized to official MSCI GICS®."""
     base_fund = fetch_fundamentals_yfinance(ticker)
 
     if provider == "yfinance":
@@ -2276,35 +1952,21 @@ def _fetch_fundamentals_for_ticker(
         if len(chosen.eps_yoy_quarters) < 3 and finnhub_api_key:
             chosen = merge_fundamentals(chosen, fetch_fundamentals_finnhub(ticker, finnhub_api_key))
 
-    # Primary official free fallback: SEC EDGAR CIK + SIC lookup whenever Yahoo Finance throttles sector/industry
-    if chosen.sector == "Unknown" or chosen.industry == "Unknown":
-        sec_sector, sec_industry, _sic = fetch_sec_edgar_sic_industry(ticker)
-        filled = False
-        if chosen.sector == "Unknown" and sec_sector != "Unknown":
-            chosen.sector = sec_sector
-            filled = True
-        if chosen.industry == "Unknown" and sec_industry != "Unknown":
-            chosen.industry = sec_industry
-            filled = True
-        if filled and "sec_edgar" not in chosen.provider_used:
-            chosen.provider_used = f"{chosen.provider_used}+sec_edgar"
-
-    # Secondary official exchange fallback: NASDAQ Screener bulk JSON (covers non-EDGAR ADRs or EDGAR outage)
-    if chosen.sector == "Unknown" or chosen.industry == "Unknown":
-        nq_map = _get_nasdaq_industry_map()
-        sym = ticker.strip().upper()
-        nq_pair = nq_map.get(sym) or nq_map.get(sym.replace("-", ".")) or nq_map.get(sym.replace(".", "-"))
-        if nq_pair:
-            nq_sec, nq_ind = nq_pair
-            filled_nq = False
-            if chosen.sector == "Unknown" and nq_sec != "Unknown":
-                chosen.sector = nq_sec
-                filled_nq = True
-            if chosen.industry == "Unknown" and nq_ind != "Unknown":
-                chosen.industry = nq_ind
-                filled_nq = True
-            if filled_nq and "nasdaq" not in chosen.provider_used:
-                chosen.provider_used = f"{chosen.provider_used}+nasdaq"
+    # Official MSCI GICS® 4-tier classification (11 Sectors / 25 Industry Groups / 163 Sub-Industries)
+    # Priority: S&P Composite 1500 GICS -> Yahoo crosswalk -> NASDAQ official bulk screener crosswalk
+    gics = resolve_gics_classification(
+        ticker=ticker,
+        raw_sector=chosen.sector,
+        raw_industry=chosen.industry,
+        allow_network=True,
+    )
+    if gics.is_known:
+        chosen.sector = gics.sector
+        chosen.gics_industry_group = gics.industry_group
+        chosen.industry = gics.sub_industry
+        chosen.gics_code = gics.sub_industry_code
+        if "gics" not in chosen.provider_used.lower():
+            chosen.provider_used = f"{chosen.provider_used}+{gics.source}"
 
     return chosen
 
@@ -2885,7 +2547,9 @@ def export_csv(results: List[StockScreenResult], output_path: Path) -> None:
             "sector": r.sector,
             "sector_rank": r.sector_rank,
             "is_sector_leader": r.is_sector_leader,
+            "gics_industry_group": r.gics_industry_group,
             "industry": r.industry,
+            "gics_code": r.gics_code,
             "industry_group_rank": r.industry_group_rank,
             "industry_stock_rank": r.industry_stock_rank,
             "is_industry_leader": r.is_industry_leader,
@@ -3090,14 +2754,15 @@ def export_markdown_summary(
         top_inds = universe_stats.get("top_industries") or []
         if top_inds:
             lines.extend([
-                "### I — Top Leading Granular Industry Groups",
+                "### I — Top Leading MSCI GICS® Sub-Industries",
                 "",
-                "| Rank | Industry Group | Sector | Stocks | Avg RS | Avg Score | Leader |",
-                "|---:|:---|:---|---:|---:|---:|:---|",
+                "| Rank | GICS Sub-Industry | GICS Code | GICS Industry Group | GICS Sector | Stocks | Avg RS | Avg Score | Leader |",
+                "|---:|:---|:---:|:---|:---|---:|---:|---:|:---|",
             ])
             for d in top_inds[:12]:
                 lines.append(
-                    f"| #{d['industry_group_rank']} | **{d['industry']}** | {d['sector']} | "
+                    f"| #{d['industry_group_rank']} | **{d['industry']}** | `{d.get('gics_code', '')}` | "
+                    f"{d.get('gics_industry_group', 'Unknown')} | {d['sector']} | "
                     f"{d['count']} | {d['avg_rs']:.1f} | {d['avg_score']:.1f} | **{d['leader']}** |"
                 )
             lines.append("")

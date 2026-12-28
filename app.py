@@ -135,7 +135,7 @@ def _parse_custom_tickers(raw: str) -> List[str]:
 
 
 def _serialize_market(market: Any, stats: Dict[str, Any]) -> Dict[str, Any]:
-    qqq_obj = stats.get("qqq_market")
+    qqq_obj = stats.get("qqq_timing") or stats.get("qqq_market")
     qqq_dict = None
     if qqq_obj is not None:
         qqq_dict = {
@@ -146,7 +146,7 @@ def _serialize_market(market: Any, stats: Dict[str, Any]) -> Dict[str, Any]:
             "power_trend": bool(qqq_obj.power_trend),
         }
 
-    risk_on = stats.get("risk_on")
+    risk_on = stats.get("risk_on_info") or stats.get("risk_on")
     risk_on_dict = None
     if isinstance(risk_on, dict):
         risk_on_dict = {
@@ -155,18 +155,18 @@ def _serialize_market(market: Any, stats: Dict[str, Any]) -> Dict[str, Any]:
             "regime": risk_on.get("regime", "Neutral"),
         }
 
-    breadth = stats.get("internal_breadth")
+    breadth = stats.get("breadth") or stats.get("internal_breadth")
     breadth_dict = None
     if isinstance(breadth, dict):
         breadth_dict = {
             "pct_above_50ma": _safe_num(breadth.get("pct_above_50ma"), 1),
-            "breadth_label": breadth.get("breadth_label", "Neutral"),
+            "breadth_label": breadth.get("breadth_tone") or breadth.get("breadth_label", "Neutral"),
             "pct_above_200ma": _safe_num(breadth.get("pct_above_200ma"), 1),
             "pct_stage2_pass": _safe_num(breadth.get("pct_stage2_pass"), 1),
             "new_highs_52w": int(breadth.get("new_highs_52w", 0)),
             "new_lows_52w": int(breadth.get("new_lows_52w", 0)),
             "net_new_highs": int(breadth.get("net_new_highs", 0)),
-            "hl_ratio_pct": _safe_num(breadth.get("hl_ratio_pct"), 1),
+            "hl_ratio_pct": _safe_num(breadth.get("high_low_pct") or breadth.get("hl_ratio_pct"), 1),
         }
 
     return {
@@ -197,6 +197,8 @@ def _serialize_stock_result(r: Any) -> Dict[str, Any]:
         "sector": r.sector or "Unknown",
         "sector_rank": _safe_int(getattr(r, "sector_rank", None)),
         "is_sector_leader": bool(getattr(r, "is_sector_leader", False)),
+        "gics_industry_group": getattr(r, "gics_industry_group", "Unknown") or "Unknown",
+        "gics_code": getattr(r, "gics_code", "") or "",
         "industry": getattr(r, "industry", "Unknown") or "Unknown",
         "industry_group_rank": _safe_int(getattr(r, "industry_group_rank", None)),
         "industry_stock_rank": _safe_int(getattr(r, "industry_stock_rank", None)),
@@ -270,6 +272,8 @@ def _build_industries_from_stocks(stocks: List[Dict[str, Any]]) -> List[Dict[str
             {
                 "rank": items_sorted[0].get("industry_group_rank") or 999,
                 "industry": ind,
+                "gics_code": items_sorted[0].get("gics_code") or "",
+                "gics_industry_group": items_sorted[0].get("gics_industry_group") or "Unknown",
                 "sector": items_sorted[0].get("sector") or "Unknown",
                 "count": len(items),
                 "avg_rs": avg_rs,
@@ -448,7 +452,7 @@ def _execute_screen_job(job_id: str, req: ScreenRequest) -> None:
                 bypass_pool_filter=(custom_tickers is not None and effective_min_dvol == 0.0),
             )
 
-            set_progress("[Stage 2/2] 整理 SEC EDGAR 細分產業與 60 日 RS 滾動軌跡...")
+            set_progress("[Stage 2/2] 整理 MSCI GICS® 行業分類與 60 日 RS 滾動軌跡...")
             stocks = [_serialize_stock_result(r) for r in results]
             industries = _build_industries_from_stocks(stocks)
 
@@ -517,16 +521,16 @@ def _execute_screen_job(job_id: str, req: ScreenRequest) -> None:
                     "universe_label": universe_label,
                     "inst_stocks": len(stock_pool_rows),
                     "stage2_pass": int(stats.get("uptrend_pass_count", 0)),
-                    "dr_80_plus": int(stats.get("uptrend_rs80_count", 0)),
-                    "vcp_tight": int(stats.get("vcp_count", 0)),
+                    "dr_80_plus": int(stats.get("uptrend_and_rs80_count", stats.get("uptrend_rs80_count", 0))),
+                    "vcp_tight": int(stats.get("vcp_tight_count", stats.get("vcp_count", 0))),
                     "pocket_pivots": int(stats.get("pocket_pivot_count", 0)),
-                    "blue_dots": int(stats.get("bluedot_count", 0)),
-                    "step_downs": int(stats.get("step_down_count", len(step_downs))),
+                    "blue_dots": int(stats.get("blue_dot_count", stats.get("bluedot_count", 0))),
+                    "step_downs": int(stats.get("stepdown_warning_count", len(step_downs))),
                     "etfs_eligible": len(etf_pool_rows),
-                    "etfs_dr_80": int(stats.get("etf_uptrend_rs80_count", 0)),
+                    "etfs_dr_80": int(stats.get("etf_uptrend_and_rs80_count", stats.get("etf_uptrend_rs80_count", 0))),
                     "excluded_total": int(stats.get("excluded_total_count", 0)),
                     "excluded_spacs": int(stats.get("excluded_spac_count", 0)),
-                    "excluded_illiquid": int(stats.get("excluded_illiquid_count", 0)),
+                    "excluded_illiquid": int(stats.get("excluded_liquidity_count", stats.get("excluded_illiquid_count", 0))),
                     "enriched_finalists": len(stocks),
                     "elapsed_seconds": round(time.time() - t0, 1),
                 },
@@ -651,7 +655,8 @@ def export_csv_endpoint(job_id: Optional[str] = Query(default=None)) -> Streamin
     stocks = data.get("stocks", [])
     buf = io.StringIO()
     cols = [
-        "ticker", "drive_score", "sector", "industry", "industry_group_rank", "is_industry_leader",
+        "ticker", "drive_score", "sector", "gics_industry_group", "industry", "gics_code",
+        "industry_group_rank", "is_industry_leader",
         "close", "avg_dollar_vol_50", "uptrend_template_pass", "rs_rating", "rs_6m", "rs_3m",
         "rs_delta_1m", "rs_trend", "rs_trajectory", "rs_new_high_before_price", "fip_label",
         "mvp_status", "vcp_tight", "pocket_pivot", "up_down_vol_ratio_50", "ext_from_50ma_atr",
