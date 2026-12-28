@@ -1267,11 +1267,13 @@ def fetch_fundamentals_finnhub(
 
 def _fmp_get_json(path: str, params: Dict[str, Any], api_key: str, timeout: float = 12.0) -> Any:
     """Perform a GET request against FinancialModelingPrep stable API."""
+    import urllib.error
     import urllib.parse
     import urllib.request
 
+    clean_key = (api_key or "").strip()
     q = {k: v for k, v in params.items() if v is not None}
-    q["apikey"] = api_key
+    q["apikey"] = clean_key
     url = f"https://financialmodelingprep.com/stable/{path}?{urllib.parse.urlencode(q)}"
     req = urllib.request.Request(
         url,
@@ -1280,9 +1282,21 @@ def _fmp_get_json(path: str, params: Dict[str, Any], api_key: str, timeout: floa
             "Accept": "application/json",
         },
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read()
-    return json.loads(raw.decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+        return json.loads(raw.decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        body = ""
+        try:
+            body = exc.read().decode("utf-8", errors="ignore").strip()
+            if clean_key:
+                body = body.replace(clean_key, "***")
+            body = body.replace("\n", " ")[:240]
+        except Exception:
+            body = ""
+        detail = f"HTTP {exc.code}: {exc.reason}" + (f" | {body}" if body else "")
+        raise RuntimeError(detail) from exc
 
 
 def parse_fmp_fundamentals(
