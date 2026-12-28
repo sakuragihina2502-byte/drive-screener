@@ -475,7 +475,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Build JSON web snapshot from DRIVE screener outputs.")
     parser.add_argument("--input-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, default=Path("web/data/latest_full_us.json"))
-    parser.add_argument("--label", type=str, default="Full US Market Snapshot (SEC EDGAR SIC)")
+    parser.add_argument("--label", type=str, default="Full US Market Snapshot (MSCI GICS®)")
     args = parser.parse_args()
     snap = build_snapshot(args.input_dir, args.output, run_label=args.label)
     size_kb = args.output.stat().st_size / 1024.0

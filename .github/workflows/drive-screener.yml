@@ -56,7 +56,7 @@ on:
     - cron: "30 21 * * 1-5"
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   screen:
@@ -157,3 +157,24 @@ jobs:
             report.txt
             summary.md
           retention-days: 30
+
+      - name: Rebuild and Publish Web Snapshot
+        if: >-
+          success() &&
+          (github.event_name == 'schedule' || ((inputs.mode || 'live') == 'live' && (inputs.universe || 'us_all') == 'us_all' && (inputs.tickers || '') == '')) &&
+          hashFiles('drive_screening_results.csv') != ''
+        run: |
+          python build_web_snapshot.py \
+            --input-dir . \
+            --output web/data/latest_full_us.json \
+            --label "Full US Market Snapshot (MSCI GICS® · Run #${{ github.run_number }})"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add web/data/latest_full_us.json
+          if git diff --cached --quiet; then
+            echo "Web snapshot unchanged; skipping commit."
+          else
+            git commit -m "chore(data): auto-update web snapshot from Run #${{ github.run_number }} [skip ci]"
+            git pull --rebase origin main
+            git push origin main
+          fi

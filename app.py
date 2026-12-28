@@ -22,6 +22,7 @@ import re
 import sys
 import threading
 import time
+import urllib.request
 import uuid
 from collections import OrderedDict, defaultdict
 from datetime import datetime, timezone
@@ -37,6 +38,11 @@ BASE_DIR = Path(__file__).resolve().parent
 WEB_DIR = BASE_DIR / "web"
 SNAPSHOT_PATH = WEB_DIR / "data" / "latest_full_us.json"
 SCREENER_PATH = BASE_DIR / "drive_screener-v2.py"
+REMOTE_SNAPSHOT_URL = os.getenv(
+    "DRIVE_SNAPSHOT_URL",
+    "https://raw.githubusercontent.com/sakuragihina2502-byte/drive-screener/main/web/data/latest_full_us.json",
+)
+_SNAPSHOT_CACHE_TTL_SECONDS = int(os.getenv("DRIVE_SNAPSHOT_TTL_SECONDS", "1800"))
 
 app = FastAPI(
     title="DRIVE Momentum Stock Screener v2",
@@ -52,8 +58,11 @@ if WEB_DIR.exists():
 _SCREENER_MOD: Any = None
 _SCREENER_LOCK = threading.Lock()
 
-# Snapshot cache
+# Snapshot cache (auto-syncs latest snapshot from GitHub Raw every TTL seconds)
 _SNAPSHOT_CACHE: Optional[Dict[str, Any]] = None
+_SNAPSHOT_CACHE_TS: float = 0.0
+_SNAPSHOT_SOURCE: str = "unloaded"
+_SNAPSHOT_LOCK = threading.Lock()
 
 # Async job store (capped to last 5 jobs to keep RAM bounded on Starter Tier)
 _JOBS: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
@@ -81,14 +90,55 @@ def _load_screener_module() -> Any:
         return _SCREENER_MOD
 
 
-def _load_snapshot() -> Dict[str, Any]:
-    global _SNAPSHOT_CACHE
-    if _SNAPSHOT_CACHE is not None:
+def _fetch_remote_snapshot(timeout: float = 10.0) -> Optional[Dict[str, Any]]:
+    if not REMOTE_SNAPSHOT_URL:
+        return None
+    req = urllib.request.Request(
+        REMOTE_SNAPSHOT_URL,
+        headers={
+            "User-Agent": "DRIVE-Momentum-Screener-Web/2.3",
+            "Accept": "application/json",
+            "Cache-Control": "no-cache",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+        data = json.loads(raw.decode("utf-8"))
+        if isinstance(data, dict) and "stocks" in data and "market" in data:
+            return data
+        return None
+    except Exception:
+        return None
+
+
+def _load_snapshot(force_refresh: bool = False) -> Dict[str, Any]:
+    global _SNAPSHOT_CACHE, _SNAPSHOT_CACHE_TS, _SNAPSHOT_SOURCE
+    now = time.time()
+    if not force_refresh and _SNAPSHOT_CACHE is not None and (now - _SNAPSHOT_CACHE_TS) < _SNAPSHOT_CACHE_TTL_SECONDS:
         return _SNAPSHOT_CACHE
-    if not SNAPSHOT_PATH.exists():
-        raise FileNotFoundError(f"Snapshot file missing: {SNAPSHOT_PATH}")
-    _SNAPSHOT_CACHE = json.loads(SNAPSHOT_PATH.read_text(encoding="utf-8"))
-    return _SNAPSHOT_CACHE
+
+    with _SNAPSHOT_LOCK:
+        now = time.time()
+        if not force_refresh and _SNAPSHOT_CACHE is not None and (now - _SNAPSHOT_CACHE_TS) < _SNAPSHOT_CACHE_TTL_SECONDS:
+            return _SNAPSHOT_CACHE
+
+        remote_data = _fetch_remote_snapshot()
+        if remote_data is not None:
+            _SNAPSHOT_CACHE = remote_data
+            _SNAPSHOT_CACHE_TS = now
+            _SNAPSHOT_SOURCE = "github_raw"
+            return _SNAPSHOT_CACHE
+
+        if _SNAPSHOT_CACHE is not None:
+            return _SNAPSHOT_CACHE
+
+        if not SNAPSHOT_PATH.exists():
+            raise FileNotFoundError(f"Snapshot file missing: {SNAPSHOT_PATH}")
+        _SNAPSHOT_CACHE = json.loads(SNAPSHOT_PATH.read_text(encoding="utf-8"))
+        _SNAPSHOT_CACHE_TS = now
+        _SNAPSHOT_SOURCE = "local_bundle"
+        return _SNAPSHOT_CACHE
 
 
 def _safe_num(val: Any, digits: int = 2) -> Optional[float]:
@@ -578,17 +628,20 @@ def serve_index() -> FileResponse:
 
 @app.get("/api/health")
 def health() -> Dict[str, Any]:
+    age_sec = int(time.time() - _SNAPSHOT_CACHE_TS) if _SNAPSHOT_CACHE_TS > 0 else None
     return {
         "status": "ok",
         "snapshot_ready": SNAPSHOT_PATH.exists(),
+        "snapshot_source": _SNAPSHOT_SOURCE,
+        "snapshot_age_sec": age_sec,
         "active_job_id": _ACTIVE_JOB_ID,
     }
 
 
 @app.get("/api/snapshot")
-def get_snapshot() -> JSONResponse:
+def get_snapshot(refresh: bool = False) -> JSONResponse:
     try:
-        data = _load_snapshot()
+        data = _load_snapshot(force_refresh=refresh)
         return JSONResponse(content=data)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
