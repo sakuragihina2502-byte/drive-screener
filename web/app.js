@@ -314,14 +314,6 @@
     const out = [];
     if (s.is_industry_leader) out.push(`<span class="sig-badge tag-info">Ind #1</span>`);
     if (s.rs_new_high_before_price) out.push(`<span class="sig-badge tag-info">Blue Dot</span>`);
-    const slopeDays = Number(s.sma200_rising_days || 0);
-    if (slopeDays >= 84) {
-      out.push(`<span class="sig-badge tag-bull" title="SMA200 連續向上 ${slopeDays} 個交易日（理想 4M+）">200MA↑${slopeDays}d</span>`);
-    } else if (slopeDays >= 63) {
-      out.push(`<span class="sig-badge tag-bull" title="SMA200 連續向上 ${slopeDays} 個交易日（理想 3M+）">200MA↑${slopeDays}d</span>`);
-    } else if (slopeDays >= 21) {
-      out.push(`<span class="sig-badge tag-neutral" title="SMA200 連續向上 ${slopeDays} 個交易日（達標 1M+）">200MA↑${slopeDays}d</span>`);
-    }
     if (s.vcp_tight) out.push(`<span class="sig-badge tag-bull">VCP</span>`);
     if (s.pocket_pivot) out.push(`<span class="sig-badge tag-bull">PP</span>`);
     if ((s.mvp_status || "").startsWith("Green")) out.push(`<span class="sig-badge tag-bull">Full MVP</span>`);
@@ -331,6 +323,35 @@
     if (s.earnings_soon) out.push(`<span class="sig-badge tag-bear">Earn Soon</span>`);
     if (s.rs_trend === "Step-Down Warning") out.push(`<span class="sig-badge tag-bear">Step-Down</span>`);
     return out.join("");
+  }
+
+  function renderSma200TrendCell(s) {
+    const days = Number(s.sma200_rising_days || 0);
+    const tier = s.sma200_slope_tier || "Weak (<1M)";
+    const s1m = s.sma200_slope_1m_pct;
+    const s3m = s.sma200_slope_3m_pct;
+    const tipParts = [`SMA200 連續向上 ${days} 個交易日 (${tier})`];
+    if (s1m != null) tipParts.push(`1M斜率 ${s1m >= 0 ? "+" : ""}${Number(s1m).toFixed(2)}%`);
+    if (s3m != null) tipParts.push(`3M斜率 ${s3m >= 0 ? "+" : ""}${Number(s3m).toFixed(2)}%`);
+    const tip = escapeHtml(tipParts.join(" · "));
+
+    let cls = "tag-neutral";
+    let label = "<1M";
+    if (days >= 84) {
+      cls = "tag-bull";
+      label = "4M+";
+    } else if (days >= 63) {
+      cls = "tag-bull";
+      label = "3M+";
+    } else if (days >= 21) {
+      cls = "tag-neutral";
+      label = "1M+";
+    } else {
+      cls = "tag-warn";
+      label = "<1M";
+    }
+    const arrow = days > 0 ? "↑" : "→";
+    return `<div title="${tip}"><span class="mono">${arrow} ${days}d</span><div style="margin-top:2px"><span class="sig-badge ${cls}">${label}</span></div></div>`;
   }
 
   function renderStocksTable() {
@@ -345,7 +366,7 @@
     $("btn-reset-filters").classList.toggle("hidden", !anyFilter);
 
     if (!list.length) {
-      tbody.innerHTML = `<tr><td colspan="11" class="empty-state">沒有符合目前篩選條件的個股，請放寬條件或清除篩選。</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="12" class="empty-state">沒有符合目前篩選條件的個股，請放寬條件或清除篩選。</td></tr>`;
       return;
     }
 
@@ -387,6 +408,7 @@
           </td>
           <td class="num mono ${d1mCls}">${d1mStr}</td>
           <td class="num mono ${extCls}">${s.ext_from_50ma_atr >= 0 ? "+" : ""}${fmtNum(s.ext_from_50ma_atr, 1)}x</td>
+          <td class="num">${renderSma200TrendCell(s)}</td>
           <td class="num mono">${fmtNum(s.up_down_vol_ratio_50, 2)}x</td>
           <td class="num mono">
             <div>${epsStr}</div>
