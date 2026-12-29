@@ -627,7 +627,11 @@ def serve_index() -> FileResponse:
     index_path = WEB_DIR / "index.html"
     if not index_path.exists():
         raise HTTPException(status_code=404, detail="Web UI index.html not found.")
-    return FileResponse(str(index_path), media_type="text/html; charset=utf-8")
+    return FileResponse(
+        str(index_path),
+        media_type="text/html; charset=utf-8",
+        headers={"Cache-Control": "no-cache, must-revalidate"},
+    )
 
 
 @app.get("/api/health")
