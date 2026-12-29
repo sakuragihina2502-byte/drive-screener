@@ -178,6 +178,10 @@ class StockScreenResult:
     eps_turnaround: bool = False
     days_to_earnings: Optional[int] = None
     earnings_soon: bool = False
+    sma200_rising_days: int = 0
+    sma200_slope_tier: str = "Weak (<1M)"
+    sma200_slope_1m_pct: Optional[float] = None
+    sma200_slope_3m_pct: Optional[float] = None
 
 
 # ---------------------------------------------------------------------------
@@ -1658,6 +1662,10 @@ def _build_screen_result(
         sma_50=tech_row["sma_50"],
         sma_150=tech_row.get("sma_150", 0.0),
         sma_200=tech_row["sma_200"],
+        sma200_rising_days=tech_row.get("sma200_rising_days", 0),
+        sma200_slope_tier=tech_row.get("sma200_slope_tier", "Weak (<1M)"),
+        sma200_slope_1m_pct=tech_row.get("sma200_slope_1m_pct"),
+        sma200_slope_3m_pct=tech_row.get("sma200_slope_3m_pct"),
         uptrend_template_pass=tech_row["uptrend_template_pass"],
         uptrend_checks=tech_row["uptrend_checks"],
         return_12m_pct=tech_row["return_12m_pct"],
@@ -2802,6 +2810,7 @@ def print_report(
         print(
             f"   D: Stage2={'PASS' if r.uptrend_template_pass else 'FAIL'} "
             f"(Close={r.close}, 50/150/200MA={r.sma_50}/{r.sma_150}/{r.sma_200}, "
+            f"200MA↑={r.sma200_rising_days}d [{r.sma200_slope_tier}], "
             f"Off52wH={r.dist_from_52w_high_pct:.1f}%, +52wL={r.above_52w_low_pct:.0f}%, 50d$Vol={_fmt_dvol(r.avg_dollar_vol_50)})"
         )
         rs6_s = str(r.rs_6m) if r.rs_6m is not None else "N/A"
