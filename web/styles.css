@@ -703,6 +703,31 @@ html, body {
   }
 }
 
+/* Classic VCP Wave & Neckline Chart in Detail Drawer */
+.vcp-meta-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+
+.vcp-chip {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+  color: var(--ink-secondary);
+}
+
+.vcp-chip strong {
+  color: var(--ink-primary);
+}
+
+.vcp-chart-container {
+  min-height: 190px;
+}
+
 /* Status & Signal Tags */
 .status-tag, .sig-badge {
   display: inline-flex;

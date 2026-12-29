@@ -8,7 +8,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+TC:wght@400;500;600;700&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/static/styles.css?v=20261229a" />
+  <link rel="stylesheet" href="/static/styles.css?v=20261229c" />
 </head>
 <body>
   <!-- Top Bar -->
@@ -431,11 +431,22 @@
         <div class="chart-readout mono" id="rs-chart-readout">將游標移至圖表上查看每日 RS 數值</div>
       </div>
 
+      <!-- Classic Mark Minervini VCP Contraction & Neckline Chart -->
+      <div class="drawer-section hidden" id="vcp-chart-section">
+        <div class="drawer-section-head">
+          <h3>VCP 逐浪收縮與頸線圖（Base Structure）</h3>
+          <span class="sig-badge tag-neutral" id="vcp-chart-badge">--</span>
+        </div>
+        <div class="vcp-meta-chips" id="vcp-meta-chips"></div>
+        <div class="rs-chart-container vcp-chart-container" id="vcp-chart-box"></div>
+        <div class="chart-readout mono" id="vcp-chart-readout">虛線藍＝Pivot 頸線突破價 · 虛線紅＝最後收縮低點止損參考</div>
+      </div>
+
       <!-- Dynamic 5-Pillar Detail Cards injected by JS -->
       <div id="drawer-pillars"></div>
     </div>
   </aside>
 
-  <script src="/static/app.js?v=20261229b"></script>
+  <script src="/static/app.js?v=20261229c"></script>
 </body>
 </html>

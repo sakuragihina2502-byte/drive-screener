@@ -203,6 +203,7 @@ jobs:
             drive_all_us_technicals.csv
             drive_etf_rs_rankings.csv
             drive_rs_history.csv
+            vcp_charts.json
             report.txt
             summary.md
           retention-days: 30

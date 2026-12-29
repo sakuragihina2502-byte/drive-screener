@@ -306,6 +306,15 @@ def build_snapshot(input_dir: Path, output_path: Path, run_label: str = "Full US
                     "range_10d_pct": _to_float(row.get("range_10d_pct")) or 0.0,
                     "vdu_ratio": _to_float(row.get("vdu_ratio")) or 1.0,
                     "vcp_tight": _to_bool(row.get("vcp_tight")),
+                    "vcp_classic_pass": _to_bool(row.get("vcp_classic_pass")),
+                    "vcp_t_count": _to_int(row.get("vcp_t_count")) or 0,
+                    "vcp_depths": (row.get("vcp_depths") or "").strip(),
+                    "vcp_pivot": _to_float(row.get("vcp_pivot")),
+                    "vcp_dist_pivot_pct": _to_float(row.get("vcp_dist_pivot_pct")),
+                    "vcp_stop_ref": _to_float(row.get("vcp_stop_ref")),
+                    "vcp_risk_pct": _to_float(row.get("vcp_risk_pct")),
+                    "vcp_vol_contracting": _to_bool(row.get("vcp_vol_contracting")),
+                    "vcp_base_days": _to_int(row.get("vcp_base_days")) or 0,
                     "pocket_pivot": _to_bool(row.get("pocket_pivot")),
                     "ext_from_50ma_atr": _to_float(row.get("ext_from_50ma_atr")) or 0.0,
                     "ext_from_21ema_atr": _to_float(row.get("ext_from_21ema_atr")) or 0.0,
@@ -448,6 +457,16 @@ def build_snapshot(input_dir: Path, output_path: Path, run_label: str = "Full US
     except Exception:
         pass
 
+    vcp_charts: Dict[str, Any] = {}
+    vcp_charts_path = input_dir / "vcp_charts.json"
+    if vcp_charts_path.exists():
+        try:
+            loaded_vcp = json.loads(vcp_charts_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_vcp, dict):
+                vcp_charts = loaded_vcp
+        except Exception:
+            vcp_charts = {}
+
     snapshot = {
         "meta": {
             "mode": "snapshot",
@@ -468,6 +487,7 @@ def build_snapshot(input_dir: Path, output_path: Path, run_label: str = "Full US
             "dates": dates_sorted,
             "series": rs_series,
         },
+        "vcp_charts": vcp_charts,
     }
 
     output_path.parent.mkdir(parents=True, exist_ok=True)

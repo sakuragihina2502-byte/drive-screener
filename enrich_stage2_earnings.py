@@ -252,6 +252,80 @@ def enrich_csv(csv_path: Path, workers: int = 2) -> None:
     # Re-sort descending by updated drive_score
     rows.sort(key=lambda r: _to_float(r.get("drive_score")) or 0.0, reverse=True)
 
+    # Classic Mark Minervini VCP (T1/T2/T3 contractions + neckline/pivot + chart JSON)
+    vcp_cols = [
+        "vcp_classic_pass",
+        "vcp_t_count",
+        "vcp_depths",
+        "vcp_pivot",
+        "vcp_dist_pivot_pct",
+        "vcp_stop_ref",
+        "vcp_risk_pct",
+        "vcp_vol_contracting",
+        "vcp_base_days",
+    ]
+    for c in vcp_cols:
+        if c not in fieldnames:
+            fieldnames.append(c)
+
+    vcp_charts: Dict[str, Any] = {}
+    vcp_pass_count = 0
+    try:
+        import json
+        import yfinance as yf  # type: ignore
+        from vcp_pattern import detect_classic_vcp
+
+        print(f"[Stage 2 Fresh-IP] Downloading 6mo OHLCV for {len(tickers)} finalists to compute classic VCP & neckline...", file=sys.stderr, flush=True)
+        raw_dl = yf.download(
+            tickers,
+            period="6mo",
+            interval="1d",
+            group_by="ticker",
+            auto_adjust=False,
+            threads=True,
+            progress=False,
+        )
+        for row in rows:
+            t = row.get("ticker", "")
+            if not t:
+                continue
+            df_t = None
+            try:
+                if len(tickers) == 1:
+                    df_t = raw_dl
+                elif hasattr(raw_dl, "columns") and getattr(raw_dl.columns, "nlevels", 1) == 2:
+                    if t in raw_dl.columns.get_level_values(0):
+                        df_t = raw_dl[t].dropna(subset=["Close"])
+            except Exception:
+                df_t = None
+
+            if df_t is None or getattr(df_t, "empty", True):
+                continue
+
+            vcp = detect_classic_vcp(df_t)
+            row["vcp_classic_pass"] = str(bool(vcp["vcp_classic_pass"]))
+            row["vcp_t_count"] = str(vcp["vcp_t_count"])
+            row["vcp_depths"] = vcp["vcp_depths"]
+            row["vcp_pivot"] = "" if vcp["vcp_pivot"] is None else str(vcp["vcp_pivot"])
+            row["vcp_dist_pivot_pct"] = "" if vcp["vcp_dist_pivot_pct"] is None else str(vcp["vcp_dist_pivot_pct"])
+            row["vcp_stop_ref"] = "" if vcp["vcp_stop_ref"] is None else str(vcp["vcp_stop_ref"])
+            row["vcp_risk_pct"] = "" if vcp["vcp_risk_pct"] is None else str(vcp["vcp_risk_pct"])
+            row["vcp_vol_contracting"] = str(bool(vcp["vcp_vol_contracting"]))
+            row["vcp_base_days"] = str(vcp["vcp_base_days"])
+            if vcp["vcp_classic_pass"]:
+                vcp_pass_count += 1
+            if vcp["vcp_chart"] is not None:
+                vcp_charts[t] = vcp["vcp_chart"]
+
+        chart_out = csv_path.parent / "vcp_charts.json"
+        chart_out.write_text(json.dumps(vcp_charts, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
+        print(
+            f"[Stage 2 Fresh-IP] Classic VCP done: {vcp_pass_count}/{len(rows)} PASS | saved {len(vcp_charts)} charts to {chart_out}",
+            flush=True,
+        )
+    except Exception as exc:
+        print(f"[WARN] Classic VCP chart generation skipped: {exc}", file=sys.stderr)
+
     with csv_path.open("w", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
@@ -260,7 +334,7 @@ def enrich_csv(csv_path: Path, workers: int = 2) -> None:
     print(
         f"[Stage 2 Fresh-IP] Done! Coverage (n={len(rows)}): "
         f"Beats>0={beats_ok}, Surprise={surp_ok}, NextEarn={earn_ok}, "
-        f"GICS_Mapped={gics_ok}, Score+3_Bumped={score_bumped}",
+        f"GICS_Mapped={gics_ok}, Score+3_Bumped={score_bumped}, ClassicVCP={vcp_pass_count}",
         flush=True,
     )
 

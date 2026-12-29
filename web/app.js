@@ -668,6 +668,147 @@
     });
   }
 
+  function renderVcpChart(ticker, stockObj) {
+    const sec = $("vcp-chart-section");
+    const box = $("vcp-chart-box");
+    const badge = $("vcp-chart-badge");
+    const chipsEl = $("vcp-meta-chips");
+    if (!sec || !box) return;
+
+    const chart = state.data && state.data.vcp_charts ? state.data.vcp_charts[ticker] : null;
+    if (!chart || !Array.isArray(chart.c) || chart.c.length < 10) {
+      sec.classList.add("hidden");
+      return;
+    }
+    sec.classList.remove("hidden");
+
+    const isPass = !!(chart.pass || (stockObj && stockObj.vcp_classic_pass));
+    const waves = Array.isArray(chart.waves) ? chart.waves : [];
+    const tCount = waves.length || (stockObj && stockObj.vcp_t_count) || 0;
+
+    badge.textContent = isPass ? `VCP PASS · ${tCount}T` : tCount >= 2 ? `收斂觀察 · ${tCount}T` : "未達 VCP";
+    badge.className = `sig-badge ${isPass ? "tag-bull" : tCount >= 2 ? "tag-info" : "tag-neutral"}`;
+
+    const depths = waves.length
+      ? waves.map((w) => `${Number(w.d).toFixed(1)}%`).join(" → ")
+      : (stockObj && stockObj.vcp_depths) || "--";
+    const pivotVal = chart.pivot != null ? Number(chart.pivot) : stockObj && stockObj.vcp_pivot;
+    const stopVal = chart.stop != null ? Number(chart.stop) : stockObj && stockObj.vcp_stop_ref;
+    const distPct = stockObj && stockObj.vcp_dist_pivot_pct != null ? Number(stockObj.vcp_dist_pivot_pct) : null;
+    const riskPct = stockObj && stockObj.vcp_risk_pct != null ? Number(stockObj.vcp_risk_pct) : null;
+
+    const chipItems = [];
+    chipItems.push(`<span class="vcp-chip">收縮: <strong class="mono">${escapeHtml(depths)}</strong></span>`);
+    if (pivotVal != null) {
+      const distStr = distPct != null ? ` (${distPct >= 0 ? "+" : ""}${distPct.toFixed(1)}%)` : "";
+      chipItems.push(`<span class="vcp-chip">Pivot: <strong class="mono">$${fmtNum(pivotVal, 2)}${distStr}</strong></span>`);
+    }
+    if (stopVal != null) {
+      const rStr = riskPct != null ? ` (-${riskPct.toFixed(1)}%)` : "";
+      chipItems.push(`<span class="vcp-chip">Stop: <strong class="mono">$${fmtNum(stopVal, 2)}${rStr}</strong></span>`);
+    }
+    chipItems.push(`<span class="vcp-chip">縮量: <strong>${chart.vol_ok ? "Yes ✓" : "—"}</strong></span>`);
+    chipItems.push(`<span class="vcp-chip">Base: <strong class="mono">${chart.base_days || 0}d</strong></span>`);
+    chipsEl.innerHTML = chipItems.join("");
+
+    // SVG layout
+    const W = 460;
+    const H = 195;
+    const padL = 8;
+    const padR = 54;
+    const padT = 18;
+    const padB = 22;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+
+    const highs = chart.h || chart.c;
+    const lows = chart.l || chart.c;
+    const closes = chart.c;
+    const dates = chart.dates || [];
+    const n = closes.length;
+
+    let minP = Math.min(...lows);
+    let maxP = Math.max(...highs);
+    if (pivotVal != null) maxP = Math.max(maxP, pivotVal);
+    if (stopVal != null) minP = Math.min(minP, stopVal);
+    const span = Math.max(maxP - minP, minP * 0.02, 0.01);
+    minP -= span * 0.08;
+    maxP += span * 0.12;
+    const ySpan = maxP - minP;
+
+    const xOf = (i) => padL + (n > 1 ? (i / (n - 1)) * plotW : plotW / 2);
+    const yOf = (p) => padT + ((maxP - p) / ySpan) * plotH;
+
+    // Subtle high-low range polygon
+    const upperPts = highs.map((p, i) => `${xOf(i).toFixed(1)},${yOf(p).toFixed(1)}`);
+    const lowerPts = lows
+      .slice()
+      .reverse()
+      .map((p, i) => `${xOf(n - 1 - i).toFixed(1)},${yOf(p).toFixed(1)}`);
+    const bandPoly = [...upperPts, ...lowerPts].join(" ");
+
+    // Close line path
+    const closePath = closes
+      .map((p, i) => `${i === 0 ? "M" : "L"}${xOf(i).toFixed(1)},${yOf(p).toFixed(1)}`)
+      .join(" ");
+
+    // Contraction wave overlays (T1, T2, T3...)
+    const waveColors = ["#6366f1", "#0ea5e9", "#10b981", "#f59e0b", "#ec4899"];
+    const waveSvg = waves
+      .map((w, idx) => {
+        const col = waveColors[idx % waveColors.length];
+        const x1 = xOf(Math.max(0, Math.min(n - 1, w.pi)));
+        const y1 = yOf(w.pp);
+        const x2 = xOf(Math.max(0, Math.min(n - 1, w.ti)));
+        const y2 = yOf(w.tp);
+        const xm = (x1 + x2) / 2;
+        const ym = Math.min(y1, y2) - 4;
+        return `
+          <line x1="${x1.toFixed(1)}" y1="${y1.toFixed(1)}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="${col}" stroke-width="2" stroke-opacity="0.85" />
+          <circle cx="${x1.toFixed(1)}" cy="${y1.toFixed(1)}" r="2.8" fill="${col}" />
+          <circle cx="${x2.toFixed(1)}" cy="${y2.toFixed(1)}" r="2.8" fill="${col}" />
+          <text x="${xm.toFixed(1)}" y="${Math.max(11, ym).toFixed(1)}" text-anchor="middle" font-size="9.5" font-weight="600" fill="${col}">${escapeHtml(w.label)} -${Number(w.d).toFixed(0)}%</text>
+        `;
+      })
+      .join("");
+
+    // Pivot neckline (horizontal dashed blue)
+    let pivotSvg = "";
+    if (pivotVal != null) {
+      const py = yOf(pivotVal);
+      pivotSvg = `
+        <line x1="${padL}" y1="${py.toFixed(1)}" x2="${W - padR}" y2="${py.toFixed(1)}" stroke="#2563eb" stroke-width="1.5" stroke-dasharray="4 3" />
+        <text x="${(W - padR + 4).toFixed(1)}" y="${(py + 3).toFixed(1)}" font-size="9.5" font-weight="600" fill="#2563eb">$${Number(pivotVal).toFixed(2)}</text>
+      `;
+    }
+
+    // Stop reference (horizontal dashed rose)
+    let stopSvg = "";
+    if (stopVal != null) {
+      const sy = yOf(stopVal);
+      stopSvg = `
+        <line x1="${padL}" y1="${sy.toFixed(1)}" x2="${W - padR}" y2="${sy.toFixed(1)}" stroke="#dc2626" stroke-width="1.2" stroke-dasharray="3 3" stroke-opacity="0.8" />
+        <text x="${(W - padR + 4).toFixed(1)}" y="${(sy + 3).toFixed(1)}" font-size="9" fill="#dc2626">$${Number(stopVal).toFixed(2)}</text>
+      `;
+    }
+
+    const startLbl = dates[0] ? dates[0].slice(5) : "";
+    const endLbl = dates[n - 1] ? dates[n - 1].slice(5) : "";
+
+    box.innerHTML = `
+      <svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}" role="img" aria-label="${escapeHtml(ticker)} VCP 逐浪收縮與頸線圖">
+        <rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="none" stroke="rgba(148,163,184,0.2)" />
+        <polygon points="${bandPoly}" fill="rgba(100,116,139,0.12)" />
+        <path d="${closePath}" fill="none" stroke="#0f172a" stroke-width="1.6" stroke-linejoin="round" />
+        ${waveSvg}
+        ${pivotSvg}
+        ${stopSvg}
+        <text x="${padL}" y="${H - 5}" font-size="9.5" fill="#64748b">${escapeHtml(startLbl)}</text>
+        <text x="${W - padR}" y="${H - 5}" text-anchor="end" font-size="9.5" fill="#64748b">${escapeHtml(endLbl)}</text>
+      </svg>
+    `;
+  }
+
   function openDetailDrawer(ticker, kind) {
     const stocks = (state.data && state.data.stocks) || [];
     const etfs = (state.data && state.data.etfs) || [];
@@ -691,6 +832,16 @@
       const revHist = (stockObj.sales_yoy_history || []).map((v) => fmtPct(v, 1)).join(" → ") || "N/A";
       const mrgHist = (stockObj.margin_history || []).map((v) => fmtPct(v, 1, false)).join(" → ") || "N/A";
 
+      renderVcpChart(ticker, stockObj);
+
+      const vcpClassicStr = stockObj.vcp_t_count
+        ? `${stockObj.vcp_classic_pass ? "PASS ✓" : "形成中"} · ${stockObj.vcp_t_count}T (${stockObj.vcp_depths || "--"})`
+        : "N/A";
+      const vcpPivotStr =
+        stockObj.vcp_pivot != null
+          ? `$${fmtNum(stockObj.vcp_pivot, 2)} (${stockObj.vcp_dist_pivot_pct != null ? (stockObj.vcp_dist_pivot_pct >= 0 ? "+" : "") + fmtNum(stockObj.vcp_dist_pivot_pct, 1) + "%" : "--"})`
+          : "N/A";
+
       $("drawer-pillars").innerHTML = `
         <div class="pillar-block">
           <h4>D — 價格結構與均線排列（Stage 2）</h4>
@@ -698,9 +849,9 @@
             <div class="kv-item"><span class="kv-k">Stage 2 檢核</span><span class="kv-v">${stockObj.uptrend_template_pass ? "PASS ✓" : "FAIL"}</span></div>
             <div class="kv-item"><span class="kv-k">最新收盤價</span><span class="kv-v mono">$${fmtNum(stockObj.close, 2)}</span></div>
             <div class="kv-item"><span class="kv-k">50 / 150 / 200 MA</span><span class="kv-v mono">${fmtNum(stockObj.sma_50, 1)} / ${fmtNum(stockObj.sma_150, 1)} / ${fmtNum(stockObj.sma_200, 1)}</span></div>
+            <div class="kv-item"><span class="kv-k">200MA 連續上升</span><span class="kv-v mono">↑ ${stockObj.sma200_rising_days || 0}d (${escapeHtml(stockObj.sma200_slope_tier || "Weak (<1M)")})</span></div>
             <div class="kv-item"><span class="kv-k">距 52 週高 / 低點</span><span class="kv-v mono">-${fmtNum(stockObj.dist_from_52w_high_pct, 1)}% / +${fmtNum(stockObj.above_52w_low_pct, 0)}%</span></div>
             <div class="kv-item"><span class="kv-k">50 日均成交額</span><span class="kv-v mono">${fmtDvol(stockObj.avg_dollar_vol_50)}</span></div>
-            <div class="kv-item"><span class="kv-k">12 個月漲幅</span><span class="kv-v mono">${fmtPct(stockObj.return_12m_pct, 1)}</span></div>
           </div>
         </div>
 
@@ -730,7 +881,9 @@
           <div class="kv-grid">
             <div class="kv-item"><span class="kv-k">MVP Ants 訊號</span><span class="kv-v">${escapeHtml(stockObj.mvp_status)}</span></div>
             <div class="kv-item"><span class="kv-k">50 日上漲/下跌量比</span><span class="kv-v mono">${fmtNum(stockObj.up_down_vol_ratio_50, 2)}x</span></div>
-            <div class="kv-item"><span class="kv-k">VCP Tight 收斂</span><span class="kv-v mono">${stockObj.vcp_tight ? "PASS" : "No"} (10dRng ${fmtNum(stockObj.range_10d_pct, 1)}%, VDU ${fmtNum(stockObj.vdu_ratio, 2)})</span></div>
+            <div class="kv-item"><span class="kv-k">VCP Tight (代理)</span><span class="kv-v mono">${stockObj.vcp_tight ? "PASS" : "No"} (10dRng ${fmtNum(stockObj.range_10d_pct, 1)}%, VDU ${fmtNum(stockObj.vdu_ratio, 2)})</span></div>
+            <div class="kv-item"><span class="kv-k">正統 VCP 浪數</span><span class="kv-v mono">${escapeHtml(vcpClassicStr)}</span></div>
+            <div class="kv-item"><span class="kv-k">Pivot 頸線 (距今)</span><span class="kv-v mono">${escapeHtml(vcpPivotStr)}</span></div>
             <div class="kv-item"><span class="kv-k">Pocket Pivot</span><span class="kv-v">${stockObj.pocket_pivot ? "Yes ✓" : "No"}</span></div>
             <div class="kv-item"><span class="kv-k">50MA / 21EMA 乖離</span><span class="kv-v mono">${fmtNum(stockObj.ext_from_50ma_atr, 1)} / ${fmtNum(stockObj.ext_from_21ema_atr, 1)} ATR ${stockObj.is_extended ? "(高乖離警示)" : ""}</span></div>
             <div class="kv-item"><span class="kv-k">14 日 ATR 波動率</span><span class="kv-v mono">${fmtNum(stockObj.atr_pct, 2)}%</span></div>
@@ -751,6 +904,8 @@
         </div>
       `;
     } else if (etfObj) {
+      const vcpSec = $("vcp-chart-section");
+      if (vcpSec) vcpSec.classList.add("hidden");
       scoreEl.textContent = `ETF RS ${etfObj.rs_rating}`;
       scoreEl.className = `drawer-score-badge mono ${etfObj.uptrend_template_pass ? "score-high" : "score-mid"}`;
       $("drawer-subtitle").textContent = `Pool 2 獨立 ETF / ETN 群組 · ${etfObj.rs_trend}`;
