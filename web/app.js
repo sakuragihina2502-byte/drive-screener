@@ -314,6 +314,14 @@
     const out = [];
     if (s.is_industry_leader) out.push(`<span class="sig-badge tag-info">Ind #1</span>`);
     if (s.rs_new_high_before_price) out.push(`<span class="sig-badge tag-info">Blue Dot</span>`);
+    const slopeDays = Number(s.sma200_rising_days || 0);
+    if (slopeDays >= 84) {
+      out.push(`<span class="sig-badge tag-bull" title="SMA200 連續向上 ${slopeDays} 個交易日（理想 4M+）">200MA↑${slopeDays}d</span>`);
+    } else if (slopeDays >= 63) {
+      out.push(`<span class="sig-badge tag-bull" title="SMA200 連續向上 ${slopeDays} 個交易日（理想 3M+）">200MA↑${slopeDays}d</span>`);
+    } else if (slopeDays >= 21) {
+      out.push(`<span class="sig-badge tag-neutral" title="SMA200 連續向上 ${slopeDays} 個交易日（達標 1M+）">200MA↑${slopeDays}d</span>`);
+    }
     if (s.vcp_tight) out.push(`<span class="sig-badge tag-bull">VCP</span>`);
     if (s.pocket_pivot) out.push(`<span class="sig-badge tag-bull">PP</span>`);
     if ((s.mvp_status || "").startsWith("Green")) out.push(`<span class="sig-badge tag-bull">Full MVP</span>`);

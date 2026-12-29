@@ -433,7 +433,32 @@ def analyze_stock_technicals(
     dist_52w_pct = ((high_52w - latest_close) / high_52w) * 100.0
     above_52w_low_pct = ((latest_close - low_52w) / low_52w) * 100.0
 
-    # Minervini Full Stage 2 Trend Template (7 price/MA checks; 8th check is RS >= 70/80 in Pillar R)
+    # SMA200 slope duration: count consecutive trading days with strictly rising SMA200 (+ve slope)
+    sma200_diff = sma_200.diff().dropna()
+    sma200_rising_days = 0
+    for val in reversed(sma200_diff.values):
+        if float(val) > 0:
+            sma200_rising_days += 1
+        else:
+            break
+
+    sma200_slope_1m_pct: Optional[float] = (
+        round(((latest_sma200 / prev_sma200) - 1.0) * 100.0, 2) if prev_sma200 > 0 else None
+    )
+    sma200_slope_3m_pct: Optional[float] = None
+    if len(sma_200) >= 64 and not pd.isna(sma_200.iloc[-63]) and float(sma_200.iloc[-63]) > 0:
+        sma200_slope_3m_pct = round(((latest_sma200 / float(sma_200.iloc[-63])) - 1.0) * 100.0, 2)
+
+    if sma200_rising_days >= 84:
+        sma200_slope_tier = "Ideal (4M+)"
+    elif sma200_rising_days >= 63:
+        sma200_slope_tier = "Ideal (3M+)"
+    elif sma200_rising_days >= 21:
+        sma200_slope_tier = "Pass (1M+)"
+    else:
+        sma200_slope_tier = "Weak (<1M)"
+
+    # Minervini Full Stage 2 Trend Template (8 price/MA checks including >=1M +ve SMA200 slope)
     c1_above_150_200 = (latest_close > latest_sma150) and (latest_close > latest_sma200)
     c2_150_above_200 = latest_sma150 > latest_sma200
     c3_mas_rising = (latest_sma200 > prev_sma200) and (latest_sma50 > prev_sma50)
@@ -441,6 +466,7 @@ def analyze_stock_technicals(
     c5_above_50 = latest_close > latest_sma50
     c6_above_52w_low_30 = above_52w_low_pct >= 30.0
     c7_near_52w_high_25 = dist_52w_pct <= 25.0
+    c8_sma200_slope_1m = (sma200_rising_days >= 21) and (latest_sma200 > prev_sma200)
 
     uptrend_checks = {
         "price_above_150_200ma": c1_above_150_200,
@@ -450,6 +476,7 @@ def analyze_stock_technicals(
         "price_above_50ma": c5_above_50,
         "at_least_30pct_above_52w_low": c6_above_52w_low_30,
         "within_25pct_of_52w_high": c7_near_52w_high_25,
+        "sma200_slope_up_1m": c8_sma200_slope_1m,
     }
     uptrend_pass = all(uptrend_checks.values())
 
@@ -616,6 +643,10 @@ def analyze_stock_technicals(
         "sma_50": round(latest_sma50, 2),
         "sma_150": round(latest_sma150, 2),
         "sma_200": round(latest_sma200, 2),
+        "sma200_rising_days": sma200_rising_days,
+        "sma200_slope_tier": sma200_slope_tier,
+        "sma200_slope_1m_pct": sma200_slope_1m_pct,
+        "sma200_slope_3m_pct": sma200_slope_3m_pct,
         "above_50ma": c5_above_50,
         "above_200ma": latest_close > latest_sma200,
         "is_52w_new_high": dist_52w_pct <= 1.0,
@@ -1542,7 +1573,12 @@ def _compute_preliminary_tech_score(tech_row: Dict, rs_rating: int) -> float:
            50d Up/Down Vol Ratio >= 1.2 (+2), ATR Extension Guardrail (-8 if >5x ATR from 50MA or >3.5x from 21EMA)
     """
     score = 0.0
-    score += 25.0 if tech_row["uptrend_template_pass"] else sum(tech_row["uptrend_checks"].values()) * 3.0
+    score += 25.0 if tech_row["uptrend_template_pass"] else sum(tech_row["uptrend_checks"].values()) * 2.7
+    rising_days = int(tech_row.get("sma200_rising_days", 0) or 0)
+    if rising_days >= 84:
+        score += 4.0
+    elif rising_days >= 63:
+        score += 2.5
     score += (rs_rating / 99.0) * 25.0
     score += max(0.0, 12.0 - tech_row["dist_from_52w_high_pct"] * 0.6)
 
@@ -2836,6 +2872,10 @@ def export_csv(results: List[StockScreenResult], output_path: Path) -> None:
             "sma_50": r.sma_50,
             "sma_150": r.sma_150,
             "sma_200": r.sma_200,
+            "sma200_rising_days": r.sma200_rising_days,
+            "sma200_slope_tier": r.sma200_slope_tier,
+            "sma200_slope_1m_pct": r.sma200_slope_1m_pct,
+            "sma200_slope_3m_pct": r.sma200_slope_3m_pct,
             "uptrend_template_pass": r.uptrend_template_pass,
             "rs_rating": r.rs_rating,
             "rs_6m": r.rs_6m,
