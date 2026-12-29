@@ -265,7 +265,7 @@
   function populateIndustryDropdown(industries) {
     const sel = $("industry-filter");
     const prev = state.industryFilter;
-    sel.innerHTML = `<option value="">全部 MSCI GICS 子行業 (${industries.length})</option>`;
+    sel.innerHTML = `<option value="">全部 MSCI GICS 行業 (${industries.length})</option>`;
     industries.forEach((g) => {
       const opt = document.createElement("option");
       opt.value = g.industry;
@@ -871,8 +871,8 @@
           <div class="kv-grid">
             <div class="kv-item"><span class="kv-k">GICS 板塊 (Sector)</span><span class="kv-v">${escapeHtml(stockObj.sector)}</span></div>
             <div class="kv-item"><span class="kv-k">GICS 行業組 (Group)</span><span class="kv-v">${escapeHtml(stockObj.gics_industry_group || "Unknown")}</span></div>
-            <div class="kv-item"><span class="kv-k">GICS 子行業</span><span class="kv-v">${escapeHtml(stockObj.industry)}</span></div>
-            <div class="kv-item"><span class="kv-k">GICS 8 碼代碼</span><span class="kv-v mono">${escapeHtml(stockObj.gics_code || "N/A")}</span></div>
+            <div class="kv-item"><span class="kv-k">GICS 行業 (74)</span><span class="kv-v">${escapeHtml(stockObj.industry)}</span></div>
+            <div class="kv-item"><span class="kv-k">GICS 6 碼代碼</span><span class="kv-v mono">${escapeHtml(stockObj.gics_code || "N/A")}</span></div>
           </div>
         </div>
 

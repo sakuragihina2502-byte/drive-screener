@@ -69,6 +69,94 @@ GICS_INDUSTRY_GROUPS: Dict[str, str] = {
 }
 
 # ---------------------------------------------------------------------------
+# 74 Official MSCI GICS Industries (6-digit codes, Level 3, 2023+ revision)
+# ---------------------------------------------------------------------------
+GICS_INDUSTRIES: Dict[str, str] = {
+    "101010": "Energy Equipment & Services",
+    "101020": "Oil, Gas & Consumable Fuels",
+    "151010": "Chemicals",
+    "151020": "Construction Materials",
+    "151030": "Containers & Packaging",
+    "151040": "Metals & Mining",
+    "151050": "Paper & Forest Products",
+    "201010": "Aerospace & Defense",
+    "201020": "Building Products",
+    "201030": "Construction & Engineering",
+    "201040": "Electrical Equipment",
+    "201050": "Industrial Conglomerates",
+    "201060": "Machinery",
+    "201070": "Trading Companies & Distributors",
+    "202010": "Commercial Services & Supplies",
+    "202020": "Professional Services",
+    "203010": "Air Freight & Logistics",
+    "203020": "Passenger Airlines",
+    "203030": "Marine Transportation",
+    "203040": "Ground Transportation",
+    "203050": "Transportation Infrastructure",
+    "251010": "Automobile Components",
+    "251020": "Automobiles",
+    "252010": "Household Durables",
+    "252020": "Leisure Products",
+    "252030": "Textiles, Apparel & Luxury Goods",
+    "253010": "Hotels, Restaurants & Leisure",
+    "253020": "Diversified Consumer Services",
+    "255010": "Distributors",
+    "255030": "Broadline Retail",
+    "255040": "Specialty Retail",
+    "301010": "Consumer Staples Distribution & Retail",
+    "302010": "Beverages",
+    "302020": "Food Products",
+    "302030": "Tobacco",
+    "303010": "Household Products",
+    "303020": "Personal Care Products",
+    "351010": "Health Care Equipment & Supplies",
+    "351020": "Health Care Providers & Services",
+    "351030": "Health Care Technology",
+    "352010": "Biotechnology",
+    "352020": "Pharmaceuticals",
+    "352030": "Life Sciences Tools & Services",
+    "401010": "Banks",
+    "402010": "Financial Services",
+    "402020": "Consumer Finance",
+    "402030": "Capital Markets",
+    "402040": "Mortgage Real Estate Investment Trusts (REITs)",
+    "403010": "Insurance",
+    "451020": "IT Services",
+    "451030": "Software",
+    "452010": "Communications Equipment",
+    "452020": "Technology Hardware, Storage & Peripherals",
+    "452030": "Electronic Equipment, Instruments & Components",
+    "453010": "Semiconductors & Semiconductor Equipment",
+    "501010": "Diversified Telecommunication Services",
+    "501020": "Wireless Telecommunication Services",
+    "502010": "Media",
+    "502020": "Entertainment",
+    "502030": "Interactive Media & Services",
+    "551010": "Electric Utilities",
+    "551020": "Gas Utilities",
+    "551030": "Multi-Utilities",
+    "551040": "Water Utilities",
+    "551050": "Independent Power and Renewable Electricity Producers",
+    "601010": "Diversified REITs",
+    "601025": "Industrial REITs",
+    "601030": "Hotel & Resort REITs",
+    "601040": "Office REITs",
+    "601050": "Health Care REITs",
+    "601060": "Residential REITs",
+    "601070": "Retail REITs",
+    "601080": "Specialized REITs",
+    "602010": "Real Estate Management & Development",
+}
+
+
+def get_gics_industry_from_code(code: str) -> Tuple[str, str]:
+    """Return (6-digit industry_code, official Level-3 Industry name) from any 6- or 8-digit GICS code."""
+    c6 = (code or "").strip()[:6]
+    if c6 in GICS_INDUSTRIES:
+        return c6, GICS_INDUSTRIES[c6]
+    return "", ""
+
+# ---------------------------------------------------------------------------
 # 163 Official MSCI GICS Sub-Industries (8-digit codes, 2023+ revision)
 # Hierarchy is encoded directly in the 8-digit code:
 #   sector_code         = code[:2]

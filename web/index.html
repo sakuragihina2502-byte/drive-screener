@@ -268,11 +268,11 @@
       <div class="toolbar">
         <div class="search-wrap">
           <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
-          <input type="search" id="stock-search" class="search-input" placeholder="搜尋代號、GICS 子行業、行業組或板塊…" />
+          <input type="search" id="stock-search" class="search-input" placeholder="搜尋代號、GICS 行業 (74)、行業組或板塊…" />
         </div>
 
-        <select id="industry-filter" class="select-input compact-select" aria-label="依 MSCI GICS 子行業篩選">
-          <option value="">全部 MSCI GICS 子行業</option>
+        <select id="industry-filter" class="select-input compact-select" aria-label="依 MSCI GICS 行業篩選">
+          <option value="">全部 MSCI GICS 行業</option>
         </select>
 
         <div class="filter-chips" id="stock-filters">
@@ -292,7 +292,7 @@
           <thead>
             <tr>
               <th class="col-rank">#</th>
-              <th data-sort="ticker" class="sortable">代號 / MSCI GICS 子行業</th>
+              <th data-sort="ticker" class="sortable">代號 / MSCI GICS 行業</th>
               <th data-sort="drive_score" class="sortable num active-sort">DRIVE 分</th>
               <th data-sort="close" class="sortable num">收盤價</th>
               <th data-sort="avg_dollar_vol_50" class="sortable num">50d 成交額</th>
@@ -311,18 +311,18 @@
       <p class="table-hint">提示：點擊任一列即可開啟右側深度剖析面板，查看 **60 日滾動 RS 軌跡互動圖** 與五維完整細項。</p>
     </section>
 
-    <!-- TAB 2: Official MSCI GICS Sub-Industries -->
+    <!-- TAB 2: Official MSCI GICS Industries (Level 3 — 74 Industries) -->
     <section class="tab-panel" id="panel-industries" role="tabpanel">
       <div class="panel-intro">
-        <p class="muted-text">採用 <a href="https://www.msci.com/indexes/index-resources/gics" target="_blank" rel="noopener noreferrer"><strong>MSCI GICS®</strong></a> 四層標準分類（11 板塊 / 25 行業組 / 74 行業 / 163 子行業）彙總領漲群組。點擊任一列可立即篩選該子行業個股。</p>
+        <p class="muted-text">採用 <a href="https://www.msci.com/indexes/index-resources/gics" target="_blank" rel="noopener noreferrer"><strong>MSCI GICS® 第 3 層「74 行業」（6 碼代碼）</strong></a> 彙總領漲群組，成份股更集中。點擊任一列可立即篩選該行業個股。</p>
       </div>
       <div class="table-wrap">
         <table class="data-table" id="industries-table">
           <thead>
             <tr>
               <th class="col-rank">排名</th>
-              <th>GICS 子行業 (Sub-Industry)</th>
-              <th>GICS 行業組 (Industry Group)</th>
+              <th>GICS 行業 (74 Industry)</th>
+              <th>GICS 行業組 (25 Group)</th>
               <th>GICS 板塊</th>
               <th class="num">家數</th>
               <th class="num">平均 RS</th>
@@ -447,6 +447,6 @@
     </div>
   </aside>
 
-  <script src="/static/app.js?v=20261229c"></script>
+  <script src="/static/app.js?v=20261229d"></script>
 </body>
 </html>

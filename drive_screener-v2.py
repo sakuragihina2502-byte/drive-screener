@@ -1745,10 +1745,18 @@ def _rank_sectors_and_industries(
             item.sector_rank = idx
             item.is_sector_leader = idx == 1 and item.uptrend_template_pass and item.rs_pass
 
-    # 2. Granular Industry Group strength ranking
+    # 2. Official MSCI GICS® Level-3 Industry (74 Industries, 6-digit code) strength ranking
+    from gics_taxonomy import get_gics_industry_from_code
+
     industries: Dict[str, List[StockScreenResult]] = {}
     for res in results:
-        key = res.industry if res.industry != "Unknown" else res.sector
+        c6, l3_name = get_gics_industry_from_code(res.gics_code)
+        if l3_name:
+            res.industry = l3_name
+            res.gics_code = c6
+            key = l3_name
+        else:
+            key = res.industry if res.industry != "Unknown" else res.sector
         industries.setdefault(key, []).append(res)
 
     industry_summary: List[Dict[str, Any]] = []

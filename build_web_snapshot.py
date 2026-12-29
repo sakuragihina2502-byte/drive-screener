@@ -183,8 +183,14 @@ def _parse_summary_md(md_text: str) -> Dict[str, Any]:
 
 def _build_industries(stocks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     import math
+    from gics_taxonomy import get_gics_industry_from_code
+
     groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for s in stocks:
+        c6, l3_name = get_gics_industry_from_code(s.get("gics_code") or "")
+        if l3_name:
+            s["industry"] = l3_name
+            s["gics_code"] = c6
         ind = s.get("industry") or "Unknown"
         if ind != "Unknown":
             groups[ind].append(s)
