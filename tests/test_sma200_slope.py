@@ -37,7 +37,7 @@ class TestSMA200SlopeStage2(unittest.TestCase):
             index=idx,
         )
         bench_df = df_up.copy()
-        tech_up = mod.compute_technicals("UP", df_up, bench_df)
+        tech_up = mod.analyze_stock_technicals("UP", df_up, bench_df)
         self.assertGreaterEqual(tech_up["sma200_rising_days"], 84)
         self.assertEqual(tech_up["sma200_slope_tier"], "Ideal (4M+)")
         self.assertTrue(tech_up["uptrend_checks"]["sma200_slope_up_1m"])
@@ -66,7 +66,7 @@ class TestSMA200SlopeStage2(unittest.TestCase):
         df_flat_broken["Open"] = vals
         df_flat_broken["High"] = vals * 1.01
         df_flat_broken["Low"] = vals * 0.99
-        tech_short = mod.compute_technicals("SHORT", df_flat_broken, bench_df)
+        tech_short = mod.analyze_stock_technicals("SHORT", df_flat_broken, bench_df)
         # Rising days can still be >=21 only if 25 days rising smoothly; verify our check logic is consistent
         self.assertEqual(
             tech_short["uptrend_checks"]["sma200_slope_up_1m"],
